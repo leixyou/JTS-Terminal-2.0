@@ -23,12 +23,12 @@ Out of the box, **Gemini App for Mac** is a chat client without direct shell acc
 
 1. **Enable targets in JTS Terminal**: open `Server Properties` on any SSH server or `Local Shell` profile, turn on `AI / MCP Access`, and set an alias (for example `prod-api` or `my-mac`).
 2. **One-click register**: open the top menu **`MCP > Configure Gemini Desktop`** (`MCP > 配置 Gemini 桌面端`). JTS Terminal automatically starts its local loopback Streamable HTTP MCP endpoint and merges the entry into `~/.gemini/config/mcp_config.json` without touching your other MCP servers.
-3. **Start chatting like an Agent**: keep JTS Terminal running, restart Gemini App for Mac (or start a new chat), and give direct tasks:
+3. **Enable & chat like an Agent**: keep JTS Terminal running, **fully quit (`⌘Q`) and reopen Gemini App for Mac**, confirm **`jts-terminal`** is enabled under **Customize > Connectors** (or **Settings > Connected Apps**), and mention **`@jts-terminal`** (or ask Gemini to check `jts-terminal` via `list_mcp`) so it routes commands through JTS instead of its built-in local terminal:
 
 ```text
-List my MCP-enabled servers in JTS Terminal and check CPU, memory, and Docker status on `prod-api`.
-Open my Mac Local Shell and inspect which process is listening on port 8080.
-检查服务器 `prod-api` 的磁盘空间和 Nginx 错误日志，并在本机 Shell 里跑一下最新构建测试。
+Use @jts-terminal (jts_list_servers) to list my servers and check CPU, memory, and Docker status on `prod-api`.
+Use @jts-terminal to open my Mac Local Shell and inspect which process is listening on port 8080.
+通过 @jts-terminal 检查服务器 `prod-api` 的磁盘空间和 Nginx 错误日志，并在本机 Shell 里跑一下最新构建测试。
 ```
 
 ### Also Works With Other AI Clients（同时支持主流 AI 客户端）
