@@ -1,47 +1,24 @@
 # JTS Terminal
 
-**One terminal for AI to operate remote machines — and your Mac — like an Agent.**
-
+**One terminal for AI to operate remote servers — and your Mac — like an Agent.**  
 **一个终端，让 Gemini App for Mac 等 AI 桌面端直接操控你的远程服务器与本机 Shell，变成真正的系统级 Agent。**
 
-JTS Terminal turns **Gemini App for Mac** (as well as Claude Desktop, Codex, Cursor, Antigravity, DeepSeek Harness, and more) into a practical local & remote operations Agent through a single native macOS MCP hub. Connect once, and your AI assistant can inspect systems, run commands, manage files, operate live terminal panes, and automate Windows desktops — while every target keeps explicit permissions, encrypted local credentials, and one-click revocation.
+> **📖 [完整图文使用教程（GitHub Wiki）](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Gemini-Desktop-MCP-Guide)** &nbsp;·&nbsp; **[🏠 Wiki 文档首页](https://github.com/leixyou/JTS-Terminal-2.0/wiki)** &nbsp;·&nbsp; **[📦 下载 macOS 公证直装版](https://github.com/leixyou/JTS-Terminal-2.0/releases)** &nbsp;·&nbsp; **[🧩 其他 AI 客户端接入](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Other-AI-Clients)** &nbsp;·&nbsp; **[🔒 隐私政策](PRIVACY.md)**
+
+[![JTS Terminal 2.0 × Gemini App for Mac](docs/images/hero-gemini-mcp.png)](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Gemini-Desktop-MCP-Guide)
 
 ---
 
 ## Use Gemini App for Mac as a Server & Local Shell Agent
 
-### 直接用 Gemini App for Mac 操作服务器和本机 Shell，当 Agent 用
-
-Out of the box, **Gemini App for Mac** is a chat client without direct shell access to your Mac or remote servers. With JTS Terminal 2.0's built-in **one-click Gemini Desktop MCP integration** (local `127.0.0.1` Streamable HTTP with a 256-bit Bearer token), Gemini App for Mac immediately becomes a capable engineering & ops Agent:
+JTS Terminal turns **Gemini App for Mac** (as well as Claude Desktop/CLI, Codex, Cursor, Antigravity, DeepSeek Harness, and Grok CLI) into a practical local & remote operations Agent through a single native macOS MCP hub:
 
 - **Operate Remote SSH Servers（直接操控远程服务器）**: run shell commands (`jts_exec`), opt-in `sudo` (`jts_sudo_exec`), browse/read/write/upload/download files over SFTP, and drive live interactive terminal panes (`jts_terminal_exec` / `jts_terminal_read`).
 - **Operate Your Mac's Local Shell（直接操控本机 Shell）**: authorize a Local Shell pane (or Local SSH `127.0.0.1`) so Gemini App for Mac can run local commands, inspect logs, run builds/tests, and manage services directly on your Mac.
 - **Operate Paired Windows PCs（直接操控 Windows 电脑）**: run scoped PowerShell, transfer files, and perform structured Windows UI Automation over RDP Companion or the encrypted relay route — even without an open RDP desktop.
-- **Full Security Boundaries（权限可控、随时收回）**: only servers and panes you explicitly enable in `AI / MCP Access` are exposed; the local HTTP MCP server binds strictly to `127.0.0.1`, blocks browser cross-origin requests, authenticates with a per-registration Bearer token, and lets you revoke terminal control at any time.
+- **Full Security Boundaries（权限可控、随时收回）**: only servers and panes you explicitly enable in `AI / MCP Access` are exposed; the local HTTP MCP server binds strictly to `127.0.0.1`, blocks browser cross-origin requests, authenticates with a 256-bit per-registration token, and lets you revoke terminal control with one click.
 
-### 3-Step Setup for Gemini App for Mac（三步接入 Gemini App for Mac）
-
-1. **Enable targets in JTS Terminal**: open `Server Properties` on any SSH server or `Local Shell` profile, turn on `AI / MCP Access`, and set an alias (for example `prod-api` or `my-mac`).
-2. **One-click register & copy Connector URL**: open the top menu **`MCP > Configure Gemini Desktop`** (`MCP > 配置 Gemini 桌面端`). JTS Terminal starts its local loopback Streamable HTTP MCP server (`127.0.0.1`), updates `~/.gemini/config/mcp_config.json`, and offers a one-click **Copy Gemini Connector URL** button (`http://127.0.0.1:<port>/mcp/t/<token>`).
-3. **Add to Gemini Connectors & chat like an Agent**: in **Gemini App for Mac**, open **Connectors → `+ Custom` → Local** (`连接器 → + 自定义 → 本地`), paste (`⌘V`) the copied Connector URL into the Command / URL field (no *Full File Access* needed; works for both the Mac App Store and GitHub Direct editions), confirm connection, and set JTS tools to **Always Allow** (`始终允许`) in Gemini. Keep JTS Terminal running and mention **`@jts-terminal`** in chat or Task mode:
-
-```text
-Use @jts-terminal (jts_list_servers) to list my servers and check CPU, memory, and Docker status on `prod-api`.
-Use @jts-terminal to open my Mac Local Shell and inspect which process is listening on port 8080.
-通过 @jts-terminal 检查服务器 `prod-api` 的磁盘空间和 Nginx 错误日志，并在本机 Shell 里跑一下最新构建测试。
-```
-
-### Also Works With Other AI Clients（同时支持主流 AI 客户端）
-
-JTS Terminal exposes the same unified MCP workspace to:
-
-- **Gemini App for Mac** (`~/.gemini/config/mcp_config.json`, local `127.0.0.1` Streamable HTTP)
-- **Claude Desktop** & **Claude CLI**
-- **Codex Desktop** & **Codex CLI**
-- **Cursor**
-- **Antigravity**
-- **DeepSeek Harness**
-- **Grok CLI**
+👉 **详细图文配置步骤（含截图、一键复制连接器 URL、Gemini「始终允许」设置与排错）请见：[GitHub Wiki · Gemini App for Mac 图文接入指南](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Gemini-Desktop-MCP-Guide)**
 
 ---
 
@@ -57,7 +34,7 @@ JTS Terminal 2.0 is available in two macOS editions built from the same codebase
 | `ssh-agent` support | macOS launchd agent + third-party agents (1Password, Secretive, etc.) | macOS launchd `ssh-agent` |
 | RDP & Relay XPC helpers | Individually sandboxed (defense-in-depth) | Individually sandboxed |
 
-> Both editions store profiles and encrypted SQLite vaults in separate directories, so installing both on the same Mac will not conflict.
+> Both editions store profiles and encrypted SQLite vaults in separate directories, so installing both on the same Mac will not conflict. See [Other AI Clients & Edition Comparison](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Other-AI-Clients) for details.
 
 ---
 
