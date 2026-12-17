@@ -16,9 +16,9 @@ JTS Terminal turns **Gemini App for Mac** (as well as Claude Desktop/CLI, Codex,
 - **Operate Remote SSH Servers（直接操控远程服务器）**: run shell commands (`jts_exec`), opt-in `sudo` (`jts_sudo_exec`), browse/read/write/upload/download files over SFTP, and drive live interactive terminal panes (`jts_terminal_exec` / `jts_terminal_read`).
 - **Operate Your Mac's Local Shell（直接操控本机 Shell）**: authorize a Local Shell pane (or Local SSH `127.0.0.1`) so Gemini App for Mac can run local commands, inspect logs, run builds/tests, and manage services directly on your Mac.
 - **Operate Paired Windows PCs（直接操控 Windows 电脑）**: run scoped PowerShell, transfer files, and perform structured Windows UI Automation over RDP Companion or the encrypted relay route — even without an open RDP desktop.
-- **Full Security Boundaries（权限可控、随时收回）**: only servers and panes you explicitly enable in `AI / MCP Access` are exposed; the local HTTP MCP server binds strictly to `127.0.0.1`, blocks browser cross-origin requests, authenticates with a 256-bit per-registration token, and lets you revoke terminal control with one click.
+- **Full Security Boundaries（权限可控、随时收回）**: only servers and panes you explicitly enable in `AI / MCP Access` are exposed; all supported MCP clients connect over local **stdio** with a per-configuration opaque registration identity (no local HTTP MCP server or port is exposed), and you can revoke terminal control with one click.
 
-👉 **详细图文配置步骤（含截图、一键复制连接器 URL、Gemini「始终允许」设置与排错）请见：[GitHub Wiki · Gemini App for Mac 图文接入指南](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Gemini-Desktop-MCP-Guide)**
+👉 **详细配置说明请见：[docs/GEMINI_DESKTOP_MCP.md](docs/GEMINI_DESKTOP_MCP.md)** 与 **[GitHub Wiki · Gemini App for Mac 接入指南](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Gemini-Desktop-MCP-Guide)**（*注：从 Build 13 起已移除本地 HTTP MCP / 连接器 URL，Gemini Desktop 改为仅限非沙盒直装版的 stdio MCP，并与 Antigravity 2.0 共用 `~/.gemini/config/mcp_config.json`；Wiki 中的旧版 HTTP 截图正待同步更新。*）
 
 ---
 
@@ -32,6 +32,7 @@ JTS Terminal 2.0 is available in two macOS editions built from the same codebase
 | Local Shell (`sudo`, full folders) | Full native user permissions, `sudo`/`su`, arbitrary folders | Sandboxed by macOS — includes one-click **Local SSH (`127.0.0.1`)** guide for full shell access |
 | Local MCP file transfers | Any local folder permitted by your macOS account | `~/Downloads` by default + user-selected `Local Transfer Folders` |
 | `ssh-agent` support | macOS launchd agent + third-party agents (1Password, Secretive, etc.) | macOS launchd `ssh-agent` |
+| Gemini Desktop MCP (`Gemini.app`) | Supported via **stdio MCP** (shares `~/.gemini/config/mcp_config.json` with Antigravity 2.0; see [docs/GEMINI_DESKTOP_MCP.md](docs/GEMINI_DESKTOP_MCP.md)) | Unavailable (`Gemini.app` runs stdio inside `/usr/bin/sandbox-exec`, which terminates App Sandbox builds with `SIGTRAP`) |
 | RDP & Relay XPC helpers | Individually sandboxed (defense-in-depth) | Individually sandboxed |
 
 > Both editions store profiles and encrypted SQLite vaults in separate directories, so installing both on the same Mac will not conflict. See [Other AI Clients & Edition Comparison](https://github.com/leixyou/JTS-Terminal-2.0/wiki/Other-AI-Clients) for details.
@@ -40,6 +41,7 @@ JTS Terminal 2.0 is available in two macOS editions built from the same codebase
 
 ## Core Capabilities
 
+- **Human / AI dual-mode workspace:** switch cleanly between **Human Mode** (`⌥⌘1`) and **AI Mode** (`⌥⌘2`). Human interactive PTYs and Multi-Exec broadcasts stay isolated from MCP automation, while AI Mode provides dedicated AI shells, a structured live MCP activity feed, and one-click stop controls.
 - **Commands and files:** use SSH/SFTP for SSH hosts, Local Shell for your Mac, or direct Companion calls for Windows PowerShell, files and background tasks.
 - **Interactive terminal bridge:** let your AI Agent execute queued commands inside an already-open terminal pane (including panes where you manually switched environment or privileges) and read terminal output cleanly.
 - **Windows interfaces:** inspect and operate supported application controls through UI Automation, with RDP available for the visible desktop.

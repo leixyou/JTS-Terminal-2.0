@@ -44,12 +44,11 @@ JTS Terminal is a local-first remote administration app. The developer does **no
 MCP access is **off by default** for every server and device profile.
 
 - **Supported clients:** JTS Terminal can register itself with local AI clients you choose (Claude Desktop, Claude CLI, Cursor, Codex Desktop, Codex CLI, Grok CLI, Gemini Desktop, Antigravity, and DeepSeek Harness).
-  - Stdio clients launch JTS Terminal locally with a per-configuration opaque registration identity.
-  - **Gemini Desktop** (sharing `~/.gemini/config/mcp_config.json` with Antigravity 2.0) connects over a strictly loopback-only (`127.0.0.1`) Streamable HTTP server hosted inside the running JTS Terminal app, authenticated with a per-registration 256-bit Bearer token (`0600` private permissions, cross-origin and non-loopback requests rejected).
+  - All supported clients connect over local stdio by launching `JTS Terminal` with a per-configuration opaque registration identity. No local HTTP MCP server is exposed. (Gemini Desktop shares `~/.gemini/config/mcp_config.json` with Antigravity 2.0 and requires the non-sandboxed GitHub Releases Direct edition because Gemini Desktop runs stdio servers under `/usr/bin/sandbox-exec`.)
 - **Data shared with registered AI clients:** Only after you explicitly enable **AI / MCP Access** on a specific profile (and, where applicable, enable pane control or opt-in SSH AI `sudo`) can a registered AI client receive data from that target. Depending on the capabilities you enable, this may include target metadata, terminal and command output, file names and file contents, and Windows/Mac desktop screenshots.
 - **Third-party AI provider handling:** Once data is returned to an AI client you registered, that AI client may transmit it to its AI model provider (for example, Anthropic, OpenAI, Google, xAI, Cursor, or DeepSeek) for processing under that provider's privacy policy, retention schedule, and training settings. JTS Terminal does not control or delete copies already transmitted to third-party AI providers.
 - **Opt-in SSH AI `sudo`:** Disabled by default per SSH profile. When explicitly enabled, `jts_sudo_exec` reads the saved separate `sudo` password (or falls back to the saved SSH password) from the local encrypted vault and sends it exclusively to the remote SSH `sudo -S` stdin channel; it is never included in logs, audit records, terminal transcripts, or MCP tool responses.
-- **Revocation:** You can disable MCP per profile, revoke persistent grants in **AI Access**, remove client registrations from the **MCP** menu or **Settings > MCP**, or turn off the **Local HTTP MCP Server** and **Terminal Bridge** switches at any time.
+- **Revocation:** You can disable MCP per profile, revoke persistent grants in **AI Access**, remove client registrations from the **MCP** menu or **Settings > MCP**, or turn off the **Terminal Bridge** switch at any time.
 
 ---
 
