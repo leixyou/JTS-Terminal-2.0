@@ -5,11 +5,11 @@ import Testing
 struct LocalTransferDefaultFoldersTests {
     @Test func defaultFoldersCoverOnlyStandardLoginHomeLocations() {
         let home = URL(fileURLWithPath: "/Users/jts-default-folder-test")
-        for name in ["Downloads", "Pictures", "Music", "Movies"] {
+        for name in ["Downloads"] {
             #expect(LocalTransferDefaultFolders.contains(home.appendingPathComponent(name), accountHome: home))
             #expect(LocalTransferDefaultFolders.contains(home.appendingPathComponent("\(name)/nested/file.bin"), accountHome: home))
         }
-        for name in ["Desktop", "Documents", "Downloads-other", "Pictures-other", ".ssh"] {
+        for name in ["Desktop", "Documents", "Pictures", "Music", "Movies", "Downloads-other", ".ssh"] {
             #expect(!LocalTransferDefaultFolders.contains(home.appendingPathComponent("\(name)/file.bin"), accountHome: home))
         }
         #expect(!LocalTransferDefaultFolders.contains(URL(fileURLWithPath: "/Users/another/Downloads/file.bin"), accountHome: home))

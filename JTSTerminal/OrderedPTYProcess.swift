@@ -128,19 +128,19 @@ final class OrderedPTYProcess {
         label: "com.lljts.JTSTerminal.ordered-pty-write",
         qos: .userInitiated
     )
-    private let lock = NSLock()
+    private nonisolated let lock = NSLock()
 
     private var eventBuffer = OrderedPTYEventBuffer()
     private var drainScheduled = false
     private var io: DispatchIO?
     private var channelCleanup: DispatchSemaphore?
     private var childMonitor: DispatchSourceProcess?
-    private var controlFileDescriptor: Int32 = -1
+    private nonisolated(unsafe) var controlFileDescriptor: Int32 = -1
     private var childLifecycle: ChildLifecycle?
-    private var _shellPid: pid_t = 0
-    private var _running = false
-    private var isStopping = false
-    private var isCancelled = false
+    private nonisolated(unsafe) var _shellPid: pid_t = 0
+    private nonisolated(unsafe) var _running = false
+    private nonisolated(unsafe) var isStopping = false
+    private nonisolated(unsafe) var isCancelled = false
 
     var shellPid: pid_t {
         lock.withLock { _shellPid }
@@ -267,7 +267,7 @@ final class OrderedPTYProcess {
         }
     }
 
-    func updateWindowSize(_ size: inout winsize) {
+    nonisolated func updateWindowSize(_ size: inout winsize) {
         lock.lock()
         defer { lock.unlock() }
         guard _running,
@@ -285,6 +285,22 @@ final class OrderedPTYProcess {
             // normal-exit observer is waiting for this same state lock.
             _ = Darwin.kill(_shellPid, SIGWINCH)
         }
+    }
+
+    @discardableResult
+    nonisolated func configureMasterFileDescriptor(
+        _ configure: (Int32) throws -> Void
+    ) rethrows -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _running,
+              !isStopping,
+              !isCancelled,
+              controlFileDescriptor >= 0 else {
+            return false
+        }
+        try configure(controlFileDescriptor)
+        return true
     }
 
     /// Stops the child and returns output already buffered but not yet

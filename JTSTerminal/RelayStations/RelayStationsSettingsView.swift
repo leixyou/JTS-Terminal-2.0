@@ -2,39 +2,50 @@
 import SwiftUI
 import JTSCompanionDevices
 
+/// Relay Stations manager matching the Nano Banana Obsidian Slate Settings concept.
 struct RelayStationsSettingsView: View {
     @State var model: RelayStationsModel = .shared
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage(AppLanguage.storageKey) private var languageRawValue = AppLanguage.defaultLanguage.rawValue
     @State private var selectedID: UUID?
     @State private var editor: RelayStationEditorRequest?
     @State private var deleting: RelayStation?
 
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
     private var language: AppLanguage { .resolved(from: languageRawValue) }
     private var selected: RelayStation? { model.stations.first { $0.id == selectedID } }
     private func t(_ en: String, _ zh: String) -> String { language.localized(en, zh) }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            subHeader
+            Rectangle().fill(palette.hairline).frame(height: 1)
+
             if let code = model.errorCode {
-                Text(RelayStationMessage.text(code, language: language))
-                    .font(.callout).foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(14)
-                    .accessibilityIdentifier("relay-stations-error")
-                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(palette.rose)
+                    Text(RelayStationMessage.text(code, language: language))
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.rose)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(palette.rosePillFill.opacity(0.45))
+                .accessibilityIdentifier("relay-stations-error")
+                Rectangle().fill(palette.hairline).frame(height: 1)
             }
+
             if !model.loaded {
                 if model.busy {
                     ProgressView(t("Loading relay stations…", "正在读取中转站…"))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ContentUnavailableView {
-                        Label(t("Relay stations unavailable", "暂时无法读取中转站"), systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(t("Reload to try reading the saved stations again.", "请重新读取已保存的中转站。"))
-                    } actions: {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle").font(.system(size: 32)).foregroundStyle(palette.amber)
+                        Text(t("Relay stations unavailable", "暂时无法读取中转站")).font(.system(size: 15, weight: .semibold)).foregroundStyle(palette.primaryText)
                         Button(t("Reload", "重新读取")) { Task { await model.refresh() } }
+                            .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
                             .accessibilityIdentifier("relay-stations-retry")
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -42,28 +53,34 @@ struct RelayStationsSettingsView: View {
             } else if model.stations.isEmpty {
                 emptyState
             } else {
-                HSplitView {
-                    stationList.frame(minWidth: 220, idealWidth: 250, maxWidth: 320)
+                HStack(spacing: 0) {
+                    stationList
+                        .frame(width: 260)
+                    Rectangle().fill(palette.hairline).frame(width: 1)
                     if let selected {
                         RelayStationDetailsView(
                             model: model, station: selected, language: language,
                             edit: { editor = RelayStationEditorRequest(station: selected) },
                             remove: { deleting = selected }
                         )
-                        .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        ContentUnavailableView(t("Select a relay station", "选择中转站"), systemImage: "network")
-                            .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                        VStack(spacing: 10) {
+                            Image(systemName: "network").font(.system(size: 32)).foregroundStyle(palette.mutedText)
+                            Text(t("Select a relay station", "选择中转站")).font(.system(size: 13.5)).foregroundStyle(palette.secondaryText)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
-            Divider()
-            Text(t("Relay stations can be reused when adding Windows devices. Device pairing and permissions are managed separately.",
-                   "添加 Windows 设备时可复用已保存的中转站。设备配对与权限需单独管理。"))
-                .font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+
+            ObsidianFooterBar {
+                Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(palette.mutedText)
+                Text(t("Relay stations are reusable across Windows and Mac devices. LAN direct devices do not require a relay.",
+                       "中转站可在 Windows 与 Mac 设备间复用。局域网直连设备无需配置中转站。"))
+            }
         }
-        .frame(minWidth: 740, minHeight: 520)
+        .background(palette.windowBackground)
         .accessibilityIdentifier("relay-stations-settings")
         .task { await model.refresh() }
         .onChange(of: model.stations.map(\.id), initial: true) { _, ids in
@@ -87,59 +104,101 @@ struct RelayStationsSettingsView: View {
         }
     }
 
-    private var header: some View {
+    private var subHeader: some View {
         HStack(spacing: 12) {
-            Label(t("Relay stations", "中转站"), systemImage: "network").font(.headline)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t("Relay Stations", "中转站"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
+                Text(t("Manage remote HTTPS relays for cross-network Companion access", "管理用于跨网络 Companion 连接的 HTTPS 中转站"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondaryText)
+            }
             Spacer()
             if model.busy {
                 ProgressView().controlSize(.small).accessibilityLabel(t("Working", "处理中"))
             }
-            Button(t("Reload", "重新读取"), systemImage: "arrow.clockwise") {
+            Button {
                 Task { await model.refresh() }
+            } label: {
+                Label(t("Reload", "重新读取"), systemImage: "arrow.clockwise")
             }
-            .disabled(model.busy).accessibilityIdentifier("relay-stations-reload")
-            Button(t("Add relay…", "添加中转站…"), systemImage: "plus") {
+            .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+            .disabled(model.busy)
+            .accessibilityIdentifier("relay-stations-reload")
+
+            Button {
                 editor = RelayStationEditorRequest(station: nil)
+            } label: {
+                Label(t("Add Relay", "添加中转站"), systemImage: "plus")
             }
+            .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
             .disabled(!model.loaded || model.busy)
             .accessibilityIdentifier("relay-stations-add")
-        }.padding(16)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(palette.subBarBackground)
     }
 
     private var stationList: some View {
-        List(selection: $selectedID) {
-            ForEach(model.stations) { station in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(station.name).lineLimit(1)
-                        Spacer(minLength: 4)
-                        if station.id == model.defaultStationID {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel(t("Default for new devices", "新设备默认中转站"))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                ObsidianSectionHeader(title: t("Stations (\(model.stations.count))", "中转站 (\(model.stations.count))"))
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 2)
+
+                ForEach(model.stations) { station in
+                    ObsidianSelectableRowCard(isSelected: selectedID == station.id) {
+                        selectedID = station.id
+                    } content: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(station.name)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.primaryText)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if station.id == model.defaultStationID {
+                                    ObsidianStatusPill(text: t("Default", "默认"), tone: .emerald)
+                                        .accessibilityLabel(t("Default for new devices", "新设备默认中转站"))
+                                }
+                            }
+                            Text(station.relayURL)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
-                    Text(station.relayURL).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .accessibilityIdentifier("relay-station-row-\(station.id.uuidString)")
                 }
-                .padding(.vertical, 4).tag(station.id)
-                .accessibilityIdentifier("relay-station-row-\(station.id.uuidString)")
             }
+            .padding(14)
         }
-        .listStyle(.sidebar).accessibilityIdentifier("relay-stations-list")
+        .background(palette.sidebarBackground)
+        .accessibilityIdentifier("relay-stations-list")
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label(t("No relay stations yet", "尚未添加中转站"), systemImage: "network")
-        } description: {
-            Text(t("Save a relay HTTPS address to reuse it for Windows connections.",
-                   "保存中转站 HTTPS 地址，供 Windows 连接使用。"))
-        } actions: {
-            Button(t("Add relay…", "添加中转站…")) { editor = RelayStationEditorRequest(station: nil) }
-                .buttonStyle(.borderedProminent).disabled(model.busy)
+        VStack(spacing: 14) {
+            Image(systemName: "network").font(.system(size: 36)).foregroundStyle(palette.humanAccent)
+            Text(t("No relay stations yet", "尚未添加中转站"))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.primaryText)
+            Text(t("Save an HTTPS relay address to reuse it across Windows and Mac remote connections. LAN direct devices do not need a relay.",
+                   "保存 HTTPS 中转站地址，供跨网络的 Windows 与 Mac 远程连接复用。局域网直连设备无需中转站。"))
+                .font(.system(size: 12))
+                .foregroundStyle(palette.secondaryText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            Button(t("Add Relay…", "添加中转站…")) { editor = RelayStationEditorRequest(station: nil) }
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                .disabled(model.busy)
                 .accessibilityIdentifier("relay-stations-empty-add")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
     }
 }
 

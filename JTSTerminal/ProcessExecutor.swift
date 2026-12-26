@@ -161,8 +161,22 @@ nonisolated final class ProcessExecutor: Sendable {
                     if let standardInput,
                        let inputPipe,
                        let data = standardInput.data(using: .utf8) {
-                        inputPipe.fileHandleForWriting.write(data)
-                        inputPipe.fileHandleForWriting.closeFile()
+                        let writeHandle = inputPipe.fileHandleForWriting
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            _ = fcntl(writeHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
+                            defer { try? writeHandle.close() }
+                            var offset = 0
+                            let chunkSize = 65_536
+                            while offset < data.count {
+                                let end = min(offset + chunkSize, data.count)
+                                do {
+                                    try writeHandle.write(contentsOf: data[offset..<end])
+                                } catch {
+                                    break
+                                }
+                                offset = end
+                            }
+                        }
                     }
                 } catch {
                     cancellationState.clear()

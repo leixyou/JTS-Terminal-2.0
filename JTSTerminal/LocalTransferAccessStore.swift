@@ -3,15 +3,15 @@ import Foundation
 /// These standard directories are covered by the main app's signed sandbox
 /// entitlements. They do not need a persisted Powerbox bookmark.
 nonisolated enum LocalTransferDefaultFolders {
-    static let names = ["Downloads", "Pictures", "Music", "Movies"]
+    static let names = ["Downloads"]
 
     static func contains(_ url: URL, accountHome: URL = MCPClientHostEnvironment.accountHomeDirectory()) -> Bool {
         let candidate = url.standardizedFileURL.path
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolved = LocalTransferAccessStore.resolvedCanonicalPath(for: url)
         return names.contains { name in
             let folder = accountHome.appendingPathComponent(name, isDirectory: true)
             return LocalTransferAccessStore.contains(candidate, in: folder.standardizedFileURL.path)
-                && LocalTransferAccessStore.contains(resolved, in: folder.resolvingSymlinksInPath().path)
+                && LocalTransferAccessStore.contains(resolved, in: LocalTransferAccessStore.resolvedCanonicalPath(for: folder))
         }
     }
 }
@@ -20,7 +20,7 @@ nonisolated struct LocalTransferAccessRequired: LocalizedError {
     let path: String
 
     var errorDescription: String? {
-        "LOCAL_FILE_ACCESS_REQUIRED: JTS Terminal cannot access \(path). Downloads, Pictures, Music and Movies are available by default. For another folder, add it in JTS Terminal > Settings > MCP > Local Transfer Folders (设置 > MCP > 本地传输文件夹), then retry. Saved folder access is reused by MCP."
+        "LOCAL_FILE_ACCESS_REQUIRED: JTS Terminal cannot access \(path). Downloads is available by default. For another folder, add it in JTS Terminal > Settings > MCP > Local Transfer Folders (设置 > MCP > 本地传输文件夹), then retry. Saved folder access is reused by MCP."
     }
 
     static func explaining(_ error: Error, path: String) -> Error {
@@ -55,11 +55,16 @@ nonisolated struct LocalTransferAccessStore {
     }
 
     let directory: URL
+    let isSandboxed: Bool
 
-    init(directory: URL? = nil) {
+    init(
+        directory: URL? = nil,
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
+    ) {
         self.directory = directory ?? MCPClientHostEnvironment
             .privateRegistrationRegistryURL().deletingLastPathComponent()
             .appendingPathComponent("LocalTransferFolders", isDirectory: true)
+        self.isSandboxed = isSandboxed
     }
 
     func folders() throws -> [Folder] {
@@ -82,10 +87,11 @@ nonisolated struct LocalTransferAccessStore {
         }
         let path = url.resolvingSymlinksInPath().standardizedFileURL.path
         let existing = try folders().first { $0.path == path }
+        let bookmarkOptions: URL.BookmarkCreationOptions = isSandboxed ? [.withSecurityScope] : []
         let folder = Folder(
             id: existing?.id ?? UUID(), path: path,
             bookmark: try url.bookmarkData(
-                options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil
+                options: bookmarkOptions, includingResourceValuesForKeys: nil, relativeTo: nil
             )
         )
         try PrivateFileSecurity.secureDirectory(at: directory)
@@ -105,10 +111,15 @@ nonisolated struct LocalTransferAccessStore {
 
     func beginAccess(to url: URL) throws -> LocalTransferAccessLease {
         let lease = LocalTransferAccessLease()
+        // Non-sandboxed direct builds have direct filesystem access and do not
+        // require Powerbox security-scoped folder bookmarks.
+        if !isSandboxed { return lease }
         // A stale custom bookmark must not block built-in file access.
         if LocalTransferDefaultFolders.contains(url) { return lease }
         let candidate = url.standardizedFileURL.path
-        for folder in try folders() where Self.contains(candidate, in: folder.path) {
+        let resolvedCandidate = Self.resolvedCanonicalPath(for: url)
+        for folder in try folders()
+        where Self.contains(candidate, in: folder.path) || Self.contains(resolvedCandidate, in: folder.path) {
             var stale = false
             let resolved: URL
             do {
@@ -122,13 +133,32 @@ nonisolated struct LocalTransferAccessStore {
             }
             lease.start(resolved)
             // Never redirect an MCP request when a bookmarked directory moves,
-            // or use a folder grant to traverse a symlink outside that folder.
-            guard resolved.resolvingSymlinksInPath().standardizedFileURL.path == folder.path,
-                  Self.contains(url.resolvingSymlinksInPath().path, in: folder.path) else {
+            // or use a folder grant to traverse a symlink outside that folder
+            // (including when the final leaf file does not yet exist).
+            guard Self.resolvedCanonicalPath(for: resolved) == folder.path,
+                  Self.contains(Self.resolvedCanonicalPath(for: url), in: folder.path) else {
                 throw LocalTransferAccessRequired(path: url.path)
             }
         }
         return lease
+    }
+
+    /// Resolves symlinks along the deepest existing ancestor so non-existent
+    /// destination files cannot bypass symlink-escape checks.
+    static func resolvedCanonicalPath(for url: URL, fileManager: FileManager = .default) -> String {
+        var current = url.standardizedFileURL
+        var tail: [String] = []
+        while current.path != "/", !fileManager.fileExists(atPath: current.path) {
+            tail.append(current.lastPathComponent)
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+        var canonical = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in tail.reversed() {
+            canonical.appendPathComponent(component)
+        }
+        return canonical.standardizedFileURL.path
     }
 
     static func contains(_ path: String, in folder: String) -> Bool {

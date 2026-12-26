@@ -7,6 +7,7 @@ app_identity="${JTS_COMPANION_SIGNING_IDENTITY:--}"
 installer_identity="${JTS_COMPANION_INSTALLER_SIGNING_IDENTITY:-}"
 configuration="${JTS_COMPANION_CONFIGURATION:-release}"
 native_only="${JTS_COMPANION_NATIVE_ONLY:-0}"
+release_public_key="${JTS_COMPANION_RELEASE_PUBLIC_KEY:-}"
 make_dmg=1
 
 usage() {
@@ -16,16 +17,19 @@ Usage: bash scripts/build_mac_companion.sh [options]
   --app-signing-identity NAME        Developer ID Application identity; default ad-hoc (-).
   --installer-signing-identity NAME  Developer ID Installer identity; default unsigned PKG.
   --configuration debug|release     Default release.
+  --release-public-key PATH         P-256 public key that update indexes must be signed with;
+                                    without it the app cannot check for updates.
   --native-only                     Build only the current architecture.
   --skip-dmg                        Build App and PKG without the optional DMG.
 USAGE
 }
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --output-dir|--app-signing-identity|--installer-signing-identity|--configuration)
+        --output-dir|--app-signing-identity|--installer-signing-identity|--configuration|--release-public-key)
             [[ $# -ge 2 && -n "$2" ]] || { echo "Missing value for $1" >&2; exit 2; }
             case "$1" in
                 --output-dir) output_dir="$2" ;;
+                --release-public-key) release_public_key="$2" ;;
                 --app-signing-identity) app_identity="$2" ;;
                 --installer-signing-identity) installer_identity="$2" ;;
                 --configuration) configuration="$2" ;;
@@ -47,6 +51,11 @@ fi
 if [[ -n "$installer_identity" && "$app_identity" == - ]]; then
     echo "A release Installer signature also requires a Developer ID Application signature." >&2; exit 2
 fi
+if [[ -n "$release_public_key" ]]; then
+    [[ -f "$release_public_key" && ! -L "$release_public_key" ]] || { echo "Release public key not found" >&2; exit 2; }
+    /usr/bin/openssl pkey -pubin -in "$release_public_key" -noout -text 2>/dev/null | grep -q 'prime256v1' \
+        || { echo "The release public key must be one P-256 PUBLIC KEY PEM" >&2; exit 2; }
+fi
 architectures=(--arch arm64 --arch x86_64)
 if [[ "$native_only" == "1" ]]; then architectures=(); fi
 
@@ -66,6 +75,10 @@ for notice in FreeRDP-Apache-2.0.txt OpenSSL-Apache-2.0.txt FreeRDP-cpufeatures-
     cp "$project_root/Vendor/FreeRDP/Licenses/$notice" "$app_path/Contents/Resources/$notice"
 done
 cp "$project_root/Vendor/FreeRDP/sbom.cdx.json" "$app_path/Contents/Resources/sbom.cdx.json"
+# Sealed by the app signature; update checks refuse to run without it.
+if [[ -n "$release_public_key" ]]; then
+    cp "$release_public_key" "$app_path/Contents/Resources/companion-release-public.pem"
+fi
 find "$app_path" -type d -exec chmod 755 {} +
 find "$app_path" -type f -exec chmod 644 {} +
 chmod 755 "$app_path/Contents/MacOS/JTSMacCompanion"

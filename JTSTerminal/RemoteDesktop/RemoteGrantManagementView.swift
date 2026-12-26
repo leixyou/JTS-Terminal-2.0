@@ -461,15 +461,15 @@ struct RemoteGrantManagementButton: View {
             )
         }
         .onAppear {
+            RemoteSecurityStoreWatcher.shared.acquire()
             _ = try? grantStore.reconcileResolvedPendingRequests(
                 targetID: session.targetID,
                 policy: session.mcpPermissionPolicy,
                 targetBinding: session.mcpGrantTargetBinding
             )
         }
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            grantStore.reloadFromDiskIfChanged()
-            RemoteCapabilityAuditStore.shared.reloadFromDiskIfChanged()
+        .onDisappear {
+            RemoteSecurityStoreWatcher.shared.release()
         }
     }
 

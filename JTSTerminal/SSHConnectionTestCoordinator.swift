@@ -25,6 +25,12 @@ final class SSHConnectionTestCoordinator: ObservableObject {
         let id: UUID
         let snapshot: SSHConnectionTestLaunchSnapshot
         let displayLabel: String
+        /// True only for the automatic key-first attempt. A failure on that
+        /// attempt keeps the request alive so the sheet can offer password
+        /// authentication as a fallback, instead of ending the test with an
+        /// opaque `Permission denied (publickey)`. An explicit user retry
+        /// clears it so the sheet cannot loop.
+        var offersPasswordFallbackAfterKeyFailure: Bool
     }
 
     private let credentialReader: RemoteCredentialReader
@@ -86,7 +92,12 @@ final class SSHConnectionTestCoordinator: ObservableObject {
         cancel()
 
         let id = UUID()
-        let pending = PendingTest(id: id, snapshot: snapshot, displayLabel: displayLabel)
+        let pending = PendingTest(
+            id: id,
+            snapshot: snapshot,
+            displayLabel: displayLabel,
+            offersPasswordFallbackAfterKeyFailure: snapshot.hasExplicitIdentityFile
+        )
         requestID = id
         pendingTest = pending
         isRunning = true
@@ -114,11 +125,35 @@ final class SSHConnectionTestCoordinator: ObservableObject {
             guard isCurrent(id), !Task.isCancelled else { return }
             task = nil
             guard let storedSecret, !storedSecret.isEmpty else {
-                pendingCredentialPrompt = descriptor(for: pending, mode: .passwordOrKeyAgent)
+                beginKeyFirstTestIfConfigured(pending: pending)
                 return
             }
             runPasswordTest(secret: storedSecret, pending: pending)
         }
+    }
+
+    /// A profile with an `-i` value and no saved password is a key-authenticated
+    /// profile. Test the configured key immediately instead of stopping at a
+    /// password sheet the profile was never going to satisfy.
+    ///
+    /// The key is skipped only when local inspection proves OpenSSH would
+    /// discard it anyway (wrong mode, wrong owner, `.ppk`, unreadable). That is
+    /// reported as a specific prompt reason instead of a 12-second handshake
+    /// that ends in `Permission denied (publickey)`.
+    private func beginKeyFirstTestIfConfigured(pending: PendingTest) {
+        guard pending.snapshot.hasExplicitIdentityFile else {
+            pendingCredentialPrompt = descriptor(for: pending, mode: .passwordOrKeyAgent)
+            return
+        }
+        guard !pending.snapshot.identityFileInspection.blocksKeyAuthentication else {
+            pendingCredentialPrompt = descriptor(
+                for: pending,
+                mode: .passwordOrKeyAgent,
+                reason: .identityFileUnusable
+            )
+            return
+        }
+        runKeyTest(pending: pending)
     }
 
     func connectOnce(secret: String, requestID: UUID) {
@@ -167,8 +202,17 @@ final class SSHConnectionTestCoordinator: ObservableObject {
     func useKeyOrAgent(requestID: UUID) {
         guard let pending = currentPendingTest(requestID),
               !isSubmittingCredential else { return }
+        // An explicit retry is the user's final decision for this attempt.
+        // Do not bounce them back into the same sheet if it fails again.
+        pendingTest?.offersPasswordFallbackAfterKeyFailure = false
         pendingCredentialPrompt = nil
         errorMessage = nil
+        runKeyTest(pending: pending)
+    }
+
+    /// Runs the frozen `-i`/agent argv. Never carries a password.
+    private func runKeyTest(pending: PendingTest) {
+        guard isCurrent(pending.id) else { return }
         runInvocation(
             RemoteCommandInvocation(
                 executable: "/usr/bin/ssh",
@@ -196,13 +240,15 @@ final class SSHConnectionTestCoordinator: ObservableObject {
 
     private func descriptor(
         for pending: PendingTest,
-        mode: SSHCredentialPromptDescriptor.Mode
+        mode: SSHCredentialPromptDescriptor.Mode,
+        reason: SSHCredentialPromptDescriptor.Reason = .missingSavedPassword
     ) -> SSHCredentialPromptDescriptor {
         SSHCredentialPromptDescriptor(
             id: pending.id,
             credentialAccount: pending.snapshot.credentialAccount,
             displayLabel: pending.displayLabel,
-            mode: mode
+            mode: mode,
+            reason: reason
         )
     }
 
@@ -263,14 +309,35 @@ final class SSHConnectionTestCoordinator: ObservableObject {
     }
 
     private func finish(id: UUID, result: CommandResult? = nil, error: String? = nil) {
-        guard isCurrent(id) else { return }
+        guard let pending = currentPendingTest(id) else { return }
         task = nil
-        requestID = nil
-        pendingTest = nil
-        pendingCredentialPrompt = nil
-        isRunning = false
-        isSubmittingCredential = false
+
+        let failed = result.map { !$0.succeeded } ?? true
+        let offerPasswordFallback = failed
+            && pending.offersPasswordFallbackAfterKeyFailure
+            && pending.snapshot.allowsSavedPasswordAutofill
+
         status = result
         errorMessage = error
+        isSubmittingCredential = false
+
+        guard offerPasswordFallback else {
+            requestID = nil
+            pendingTest = nil
+            pendingCredentialPrompt = nil
+            isRunning = false
+            return
+        }
+
+        // The key-first attempt is over, but the user still owns one decision:
+        // supply a password, or cancel. Keep the request alive so the sheet can
+        // show what OpenSSH actually said.
+        pendingTest?.offersPasswordFallbackAfterKeyFailure = false
+        pendingCredentialPrompt = descriptor(
+            for: pending,
+            mode: .passwordOrKeyAgent,
+            reason: .keyFileAuthenticationFailed
+        )
+        isRunning = true
     }
 }

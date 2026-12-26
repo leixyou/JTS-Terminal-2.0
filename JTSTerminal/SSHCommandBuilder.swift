@@ -85,9 +85,10 @@ struct SSHCommandBuilder {
     }
 
     /// Interactive terminal panes always require a server-side PTY. Force the
-    /// request explicitly so OpenSSH treats its redundant child-side terminal
-    /// mode transition as quiet when App Sandbox denies `TIOCSETAW`; JTS has
-    /// already established and verified the equivalent raw local PTY mode.
+    /// request explicitly so OpenSSH treats its child-side `TIOCSETAW` raw-mode
+    /// transition as quiet when App Sandbox denies slave-TTY ioctls; JTS keeps
+    /// the local PTY cooked until OpenSSH finishes `pty-req`, then establishes
+    /// the equivalent raw local PTY mode on the master descriptor.
     static func interactiveSSHArguments(for session: RemoteSession) -> [String] {
         sshArguments(
             for: session,
@@ -550,7 +551,7 @@ struct SSHCommandBuilder {
         let targetPath = path.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "~"
         let safeMode = mode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let script = """
-        import base64, json, os, sys, tempfile
+        import base64, json, os, stat, sys, tempfile
         path = os.path.expanduser(sys.argv[1])
         create_parents = sys.argv[2] == "true"
         mode = sys.argv[3]
@@ -559,12 +560,26 @@ struct SSHCommandBuilder {
         directory = os.path.dirname(path) or "."
         if create_parents:
             os.makedirs(directory, exist_ok=True)
+        existing_mode = None
+        if not mode:
+            try:
+                existing_stat = os.lstat(path)
+                if stat.S_ISREG(existing_stat.st_mode):
+                    existing_mode = stat.S_IMODE(existing_stat.st_mode)
+            except OSError:
+                existing_mode = None
         fd, temp_path = tempfile.mkstemp(prefix=".jts-terminal-", dir=directory)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
             if mode:
                 os.chmod(temp_path, int(mode, 8))
+            elif existing_mode is not None:
+                os.chmod(temp_path, existing_mode)
+            else:
+                current_umask = os.umask(0)
+                os.umask(current_umask)
+                os.chmod(temp_path, 0o666 & ~current_umask)
             os.replace(temp_path, path)
         except BaseException:
             try:
@@ -647,6 +662,19 @@ struct SSHCommandBuilder {
         "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
+    /// Quotes a remote shell path safely while allowing a leading `~` or `~/`
+    /// to resolve against the remote user's `$HOME` without shell injection.
+    nonisolated static func shellQuoteRemotePath(_ value: String) -> String {
+        if value == "~" || value == "~/" {
+            return "\"$HOME\""
+        }
+        if value.hasPrefix("~/") {
+            let suffix = String(value.dropFirst(2))
+            return "\"$HOME\"/\(shellQuote(suffix))"
+        }
+        return shellQuote(value)
+    }
+
     static func sftpQuotePath(_ value: String) -> String {
         let sanitized = value
             .replacingOccurrences(of: "\n", with: "")
@@ -674,7 +702,7 @@ struct SSHCommandBuilder {
     }
 
     static func expandedHomePath(_ path: String) -> String {
-        (path as NSString).expandingTildeInPath
+        MCPClientHostEnvironment.expandingTilde(in: path)
     }
 
     static func managedKnownHostsFilePath(

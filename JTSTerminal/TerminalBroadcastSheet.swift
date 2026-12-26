@@ -9,12 +9,14 @@ import SwiftUI
 
 struct TerminalBroadcastSheet: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var coordinator: TerminalBroadcastCoordinator
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
 
             Group {
                 switch coordinator.phase {
@@ -30,58 +32,41 @@ struct TerminalBroadcastSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Divider()
             footer
         }
+        .background(palette.windowBackground)
         .frame(minWidth: 720, idealWidth: 780, minHeight: 560, idealHeight: 640)
         .interactiveDismissDisabled(coordinator.phase == .running)
         .accessibilityIdentifier("terminal-multi-exec-sheet")
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 14) {
-            Image(systemName: "rectangle.3.group.bubble")
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(language.localized("Multi-Exec", "批量执行"))
-                    .font(.title2.weight(.semibold))
-                Text(stepSubtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Text(stepLabel)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(.quaternary, in: Capsule())
+        ObsidianWindowHeader(
+            title: language.localized("Multi-Exec", "批量执行"),
+            systemImage: "rectangle.3.group.bubble",
+            subtitle: stepSubtitle
+        ) {
+            ObsidianStatusPill(text: stepLabel, tone: coordinator.phase == .running ? .amber : .human)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 16)
     }
 
     private var selectionStep: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(language.localized("Ready terminal panes", "已就绪的终端窗格"))
-                    .font(.headline)
+                ObsidianSectionHeader(title: language.localized("Ready Terminal Panes", "已就绪的终端窗格"))
 
                 Spacer()
 
                 Button(language.localized("Select All Ready", "全选已就绪")) {
                     coordinator.selectAllEligible()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                 .disabled(coordinator.eligibleTargets.isEmpty)
 
                 Button(language.localized("Clear", "清除")) {
                     coordinator.clearSelection()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                 .disabled(coordinator.selectedTargetIDs.isEmpty)
             }
 
@@ -89,25 +74,25 @@ struct TerminalBroadcastSheet: View {
 
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Text(language.localized("Command", "命令"))
-                        .font(.headline)
+                    ObsidianSectionHeader(title: language.localized("Command", "命令"))
                     Spacer()
                     Text("\(coordinator.command.count)/\(TerminalMCPCommandRequest.maximumCommandCharacters)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.mutedText)
                 }
 
                 TextEditor(text: $coordinator.command)
-                    .font(.system(.body, design: .monospaced))
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(palette.primaryText)
                     .scrollContentBackground(.hidden)
-                    .padding(8)
+                    .padding(10)
                     .background(
-                        Color(nsColor: .textBackgroundColor),
+                        palette.insetSurface,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
                     .overlay {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(.separator, lineWidth: 1)
+                            .stroke(palette.hairline, lineWidth: 1)
                             .allowsHitTesting(false)
                     }
                     .frame(minHeight: 100, maxHeight: 140)
@@ -120,13 +105,13 @@ struct TerminalBroadcastSheet: View {
                     "Multi-Exec does not add the command or captured output to command history, audit logs, macros, or the clipboard. Closing the panel releases its command and result references.",
                     "批量执行不会把命令或捕获的输出写入命令历史、审计日志、宏或剪贴板。关闭面板后会释放其命令和结果引用。"
                 ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.mutedText)
             }
 
             errorBanner
         }
-        .padding(22)
+        .padding(20)
     }
 
     private var targetList: some View {
@@ -140,12 +125,13 @@ struct TerminalBroadcastSheet: View {
                 Text(language.localized("Status", "状态"))
                     .frame(width: 110, alignment: .leading)
             }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(palette.mutedText)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .background(palette.subBarBackground)
 
-            Divider()
+            Rectangle().fill(palette.hairline).frame(height: 1)
 
             if coordinator.targets.isEmpty {
                 ContentUnavailableView(
@@ -162,18 +148,19 @@ struct TerminalBroadcastSheet: View {
                     LazyVStack(spacing: 0) {
                         ForEach(coordinator.targets) { target in
                             targetRow(target)
-                            Divider()
+                            Rectangle().fill(palette.hairline).frame(height: 1)
                         }
                     }
                 }
             }
         }
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .background(palette.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(.separator, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 1)
                 .allowsHitTesting(false)
         }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .frame(minHeight: 160, maxHeight: 230)
     }
 
@@ -454,7 +441,11 @@ struct TerminalBroadcastSheet: View {
             .accessibilityValue(resultMetadata(result))
         }
         .padding(12)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .background(palette.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 1)
+        )
         .accessibilityIdentifier("terminal-multi-exec-result-\(result.id.uuidString)")
     }
 
@@ -465,34 +456,39 @@ struct TerminalBroadcastSheet: View {
                 localizedBroadcastMessage(coordinator.errorMessage),
                 systemImage: "exclamationmark.triangle.fill"
             )
-                .font(.callout)
-                .foregroundStyle(.red)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityIdentifier("terminal-multi-exec-error")
+            .font(.system(size: 12))
+            .foregroundStyle(palette.rose)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.rosePillFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(palette.rosePillBorder, lineWidth: 1)
+            )
+            .accessibilityIdentifier("terminal-multi-exec-error")
         }
     }
 
     @ViewBuilder
     private var footer: some View {
-        HStack {
+        ObsidianFooterBar {
             switch coordinator.phase {
             case .selection:
                 Button(language.localized("Cancel", "取消"), role: .cancel) {
                     coordinator.close()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral))
                 Spacer()
                 Text(language.localized(
                     "\(coordinator.selectedTargetIDs.count) selected",
                     "已选择 \(coordinator.selectedTargetIDs.count) 个"
                 ))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(palette.secondaryText)
                 Button(language.localized("Review", "审阅")) {
                     coordinator.review()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
                 .disabled(!coordinator.canReview)
                 .accessibilityIdentifier("terminal-multi-exec-review-button")
 
@@ -500,6 +496,7 @@ struct TerminalBroadcastSheet: View {
                 Button(language.localized("Back", "返回")) {
                     coordinator.returnToSelection()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral))
                 Spacer()
                 Button(language.localized(
                     "Run on \(coordinator.selectedTargets.count) Panes",
@@ -507,15 +504,15 @@ struct TerminalBroadcastSheet: View {
                 )) {
                     coordinator.runConfirmedBatch()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
                 .disabled(!coordinator.canRun)
                 .accessibilityIdentifier("terminal-multi-exec-run-button")
 
             case .running:
                 Spacer()
                 Text(language.localized("Do not close the terminal panes.", "请勿关闭终端窗格。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondaryText)
                 Spacer()
 
             case .results:
@@ -523,12 +520,10 @@ struct TerminalBroadcastSheet: View {
                 Button(language.localized("Close and Clear", "关闭并清除")) {
                     coordinator.close()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
                 .accessibilityIdentifier("terminal-multi-exec-close-button")
             }
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 14)
     }
 
     private var stepLabel: String {

@@ -11,6 +11,84 @@ protocol CompanionRuntimeSession: Sendable {
     func close() async
 }
 
+enum CompanionRuntimeSessionFactory {
+    static func make(_ input: CompanionIPCOpen) throws -> any CompanionRuntimeSession {
+        try input.validate()
+        if input.isDirect {
+            return try DirectCompanionRuntimeSession(input)
+        }
+        return try PinnedCompanionRuntimeSession(input)
+    }
+}
+
+actor DirectCompanionRuntimeSession: CompanionRuntimeSession {
+    private let identity: RelayIdentity
+    private let peer: PairedCompanionDevice
+    private let connector: DirectCompanionConnector
+    private var channel: (any CompanionSecureChannel)?
+    private var control: CompanionControlClient?
+
+    init(_ input: CompanionIPCOpen) throws {
+        try input.validate()
+        identity = RelayIdentity(privateKey: try P256.Signing.PrivateKey(rawRepresentation: input.privateKey))
+        peer = try PairedCompanionDevice(publicKeySPKI: input.peerSPKI, allowedLanes: [.control],
+                                        allowWindows10TLS12: input.allowWindows10TLS12)
+        guard peer.deviceID != identity.deviceID else { throw CompanionTransportError.invalidIdentity }
+        let endpoint = try DirectEndpoint(urlString: input.relayURL)
+        connector = DirectCompanionConnector(endpoint: endpoint)
+    }
+
+    func connect() async throws -> String {
+        let (sessionID, secure, client) = try await connector.connectControl(identity: identity, peer: peer) { [weak self] in
+            await self?.close()
+        }
+        channel = secure
+        control = client
+        return sessionID
+    }
+
+    func heartbeat() async throws {
+        // Direct LAN TCP connections rely on TCP keepalive and per-operation control timeouts; no HTTP relay presence.
+        guard channel != nil, control != nil else { throw CompanionTransportError.connectionClosed }
+    }
+
+    func execute(_ request: CompanionIPCRequest) async throws -> Data {
+        guard let client = control else { throw CompanionTransportError.authenticationRequired }
+        switch request.operation {
+        case .authorizeDesktop:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCDesktopAuthorization.self)
+            return try CompanionIPCCodec.encodePayload(await client.authorizeDesktop(
+                input, identity: identity, authorityOrigin: DirectCompanionLimits.authorityOrigin, peerSPKI: peer.publicKeySPKI))
+        case .status:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
+            return try CompanionIPCCodec.encodePayload(await client.status(grantID: input.grantID))
+        case .submit:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCSubmit.self)
+            return try CompanionIPCCodec.encodePayload(await client.submit(jobID: input.jobID, grantID: input.grantID,
+                kind: input.kind, deadline: Date(timeIntervalSince1970: Double(input.deadlineUnixMilliseconds) / 1000),
+                payload: input.payload, allowDisconnected: input.allowDisconnected))
+        case .job, .cancel:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCJob.self)
+            let receipt = request.operation == .job
+                ? try await client.job(jobID: input.jobID, grantID: input.grantID)
+                : try await client.cancel(jobID: input.jobID, grantID: input.grantID)
+            return try CompanionIPCCodec.encodePayload(receipt)
+        case .output:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCOutput.self)
+            return try CompanionIPCCodec.encodePayload(await client.output(jobID: input.jobID, grantID: input.grantID,
+                offset: input.offset, maximumBytes: input.maximumBytes))
+        default: throw CompanionControlError.invalidRequest
+        }
+    }
+
+    func close() async {
+        control = nil
+        let previous = channel
+        channel = nil
+        await previous?.close()
+    }
+}
+
 struct PinnedCompanionRuntimeSession: CompanionRuntimeSession {
     let identity: RelayIdentity
     let relay: RelayHTTPClient

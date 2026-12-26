@@ -21,12 +21,17 @@ struct DesktopGrantProof: Codable {
 public extension CompanionControlClient {
     func authorizeDesktop(_ input: CompanionIPCDesktopAuthorization, identity: RelayIdentity,
                           endpoint: RelayEndpoint, peerSPKI: Data, now: Date = Date()) async throws -> CompanionDesktopAcknowledgement {
+        try await authorizeDesktop(input, identity: identity, authorityOrigin: endpoint.canonicalOrigin, peerSPKI: peerSPKI, now: now)
+    }
+
+    func authorizeDesktop(_ input: CompanionIPCDesktopAuthorization, identity: RelayIdentity,
+                          authorityOrigin: String, peerSPKI: Data, now: Date = Date()) async throws -> CompanionDesktopAcknowledgement {
         try input.validate()
         let issued = input.issuedAtUnixSeconds
         let current = Int64(now.timeIntervalSince1970)
         guard issued <= current + 120, input.expiresAtUnixSeconds > current,
               input.expiresAtUnixSeconds - issued <= 366 * 86400 else { throw CompanionControlError.invalidRequest }
-        let unsigned = DesktopGrantProof(relayOrigin: endpoint.canonicalOrigin, targetBinding: input.targetBinding,
+        let unsigned = DesktopGrantProof(relayOrigin: authorityOrigin, targetBinding: input.targetBinding,
             companionDeviceId: RelayIdentity.deviceID(publicKeySPKI: peerSPKI), controllerDeviceId: identity.deviceID,
             pairingId: try ControlLimits.canonical(input.pairingID), controlGrantId: try ControlLimits.canonical(input.controlGrantID),
             desktopGrantId: try ControlLimits.canonical(input.desktopGrantID), issuedAtUnixSeconds: issued,

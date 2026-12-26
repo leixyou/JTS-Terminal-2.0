@@ -4,11 +4,12 @@ import SwiftUI
 struct JTSMacCompanionApp: App {
     @StateObject private var server = CompanionServer()
     @StateObject private var nativeServer = NativeRelayHostRuntime()
+    @StateObject private var updater = CompanionUpdater()
     @NSApplicationDelegateAdaptor(CompanionAppDelegate.self) private var appDelegate
 
     var body: some Scene {
         WindowGroup("JTS Mac Companion", id: "companion") {
-            CompanionView(server: server, nativeServer: nativeServer)
+            CompanionView(server: server, nativeServer: nativeServer, updater: updater)
                 .onAppear { appDelegate.server = server; appDelegate.nativeServer = nativeServer }
         }
         .defaultSize(width: 640, height: 640)

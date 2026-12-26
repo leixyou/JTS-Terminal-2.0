@@ -20,17 +20,23 @@ nonisolated enum SSHAgentSandboxPolicy {
         case notConfigured
         /// The macOS launchd ssh-agent, reachable from the sandbox.
         case systemAgent
+        /// Any agent socket in a non-sandboxed direct-distribution build.
+        case directAgent(socketPath: String)
         /// Another agent socket, which the sandbox denies.
         case blockedBySandbox(socketPath: String)
     }
 
     static func availability(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
     ) -> Availability {
         let path = environment["SSH_AUTH_SOCK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !path.isEmpty else { return .notConfigured }
-        return isSystemAgentSocket(path) ? .systemAgent : .blockedBySandbox(socketPath: path)
+        if isSystemAgentSocket(path) {
+            return .systemAgent
+        }
+        return isSandboxed ? .blockedBySandbox(socketPath: path) : .directAgent(socketPath: path)
     }
 
     static func isSystemAgentSocket(_ path: String) -> Bool {

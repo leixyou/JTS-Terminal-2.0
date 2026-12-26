@@ -643,6 +643,7 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				"zh-Hans",
 				Base,
 			);
 			mainGroup = 3021355E2FA23D6A009C2A46;
@@ -906,7 +907,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				ENABLE_APP_SANDBOX = YES;
@@ -939,7 +940,7 @@
 				CODE_SIGN_IDENTITY = "3rd Party Mac Developer Application";
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				ENABLE_APP_SANDBOX = YES;
@@ -1095,7 +1096,7 @@
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1116,7 +1117,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1150,7 +1151,7 @@
 				INFOPLIST_KEY_CFBundleName = "JTS Terminal";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 JTS Terminal. All rights reserved.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to the SSH servers you save, including servers on your local network. It does not browse or scan the network.";
 				INFOPLIST_KEY_UIFileSharingEnabled = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -1194,7 +1195,7 @@
 				INFOPLIST_KEY_CFBundleName = "JTS Terminal";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 JTS Terminal. All rights reserved.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to the SSH servers you save, including servers on your local network. It does not browse or scan the network.";
 				INFOPLIST_KEY_UIFileSharingEnabled = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -1343,7 +1344,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				ENABLE_APP_SANDBOX = YES;
@@ -1355,8 +1356,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "JTS Terminal";
 				INFOPLIST_KEY_CFBundleName = "JTS Terminal";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to Windows and server addresses you explicitly save or open. RDP and Windows Companion do not scan or open additional TCP/UDP listeners. User-started SSH tunnels listen only on bind addresses the user explicitly configures.";
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to the SSH servers, Windows RDP and Mac desktops, and relay stations you explicitly configure. It does not browse or scan the local network. User-started SSH tunnels and Screen Sharing loopback bridges listen only on loopback or explicitly configured addresses.";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 JTS Terminal. All rights reserved.";
 				JTS_RDP2_APP_ENTITLEMENTS = JTSTerminal/JTSTerminal.entitlements;
 				JTS_REQUIRE_WINDOWS_COMPANION_INSTALLER = 0;
 				JTS_UI_TEST_BUNDLE_SUFFIX = .UITesting;
@@ -1388,7 +1389,7 @@
 				CODE_SIGN_IDENTITY = "3rd Party Mac Developer Application";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				ENABLE_APP_SANDBOX = YES;
@@ -1400,10 +1401,10 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "JTS Terminal";
 				INFOPLIST_KEY_CFBundleName = "JTS Terminal";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to Windows and server addresses you explicitly save or open. RDP and Windows Companion do not scan or open additional TCP/UDP listeners. User-started SSH tunnels listen only on bind addresses the user explicitly configures.";
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to the SSH servers, Windows RDP and Mac desktops, and relay stations you explicitly configure. It does not browse or scan the local network. User-started SSH tunnels and Screen Sharing loopback bridges listen only on loopback or explicitly configured addresses.";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 JTS Terminal. All rights reserved.";
 				JTS_RDP2_APP_ENTITLEMENTS = JTSTerminal/JTSTerminal.entitlements;
-				JTS_REQUIRE_WINDOWS_COMPANION_INSTALLER = 1;
+				JTS_REQUIRE_WINDOWS_COMPANION_INSTALLER = 0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -1430,7 +1431,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1460,7 +1461,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1494,7 +1495,7 @@
 				CODE_SIGN_ENTITLEMENTS = JTFreeRDPService/JTFreeRDPService.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				ENABLE_APP_SANDBOX = YES;
@@ -1544,7 +1545,7 @@
 				CODE_SIGN_ENTITLEMENTS = JTFreeRDPService/JTFreeRDPService.entitlements;
 				CODE_SIGN_IDENTITY = "3rd Party Mac Developer Application";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = YOURTEAMID;
 				ENABLE_APP_SANDBOX = YES;

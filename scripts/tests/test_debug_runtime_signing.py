@@ -14,6 +14,7 @@ from lib.debug_runtime_signing import (
     APP_IDENTIFIER, APP_RELATIVE, ASKPASS_ENTITLEMENTS, XPC_ENTITLEMENTS,
     GET_TASK_ALLOW, TEST_ROOT_READ, TEST_MACH_LOOKUP,
     DEFAULT_FOLDER_ENTITLEMENTS,
+    LEGACY_MEDIA_FOLDER_ENTITLEMENTS,
     COMPANION_XPC_RELATIVE, COMPANION_XPC_IDENTIFIER,
     DebugRuntimeError, DebugRuntimeSigning,
 )
@@ -118,9 +119,24 @@ class DebugRuntimeSigningTests(unittest.TestCase):
     def test_default_folder_migration_rejects_partial_or_unknown_permissions(self):
         source = {"com.apple.security.app-sandbox": True, **DEFAULT_FOLDER_ENTITLEMENTS}
         self.write_plist(self.root / "JTSTerminal/JTSTerminal.entitlements", source)
-        for key in DEFAULT_FOLDER_ENTITLEMENTS:
+        self.expected[self.app].update(DEFAULT_FOLDER_ENTITLEMENTS)
+        # Cached build carrying all three legacy media entitlements can be rebuilt, not finalized.
+        self.actual[self.app] = {
+            **source,
+            **LEGACY_MEDIA_FOLDER_ENTITLEMENTS,
+            GET_TASK_ALLOW: True,
+        }
+        self.assertIsNone(self.runtime.prepare_build())
+        with self.assertRaisesRegex(DebugRuntimeError, "missing core"):
+            self.runtime.finalize()
+        # Partial legacy media entitlements or unknown keys are rejected.
+        for key in LEGACY_MEDIA_FOLDER_ENTITLEMENTS:
             with self.subTest(key=key):
-                self.actual[self.app] = {**source, GET_TASK_ALLOW: True}
+                self.actual[self.app] = {
+                    **source,
+                    **LEGACY_MEDIA_FOLDER_ENTITLEMENTS,
+                    GET_TASK_ALLOW: True,
+                }
                 del self.actual[self.app][key]
                 with self.assertRaisesRegex(DebugRuntimeError, "missing core"):
                     self.runtime.prepare_build()
@@ -284,6 +300,24 @@ class DebugRuntimeSigningTests(unittest.TestCase):
         with self.assertRaisesRegex(DebugRuntimeError, "still running"):
             self.runtime.finalize()
         self.assertEqual(self.signed_paths(), [])
+
+    def test_gui_product_blocks_on_its_own(self):
+        self.processes = f"123 {self.app}/Contents/MacOS/JTS Terminal\n".encode()
+        with self.assertRaisesRegex(DebugRuntimeError, "still running"):
+            self.runtime.require_idle()
+
+    def test_mcp_bridge_process_is_not_a_gui_product(self):
+        # A live MCP stdio bridge must not make the daily product look busy;
+        # build_and_run.sh already excludes it when stopping the GUI app.
+        self.processes = (
+            f"4805 {self.app}/Contents/MacOS/JTS Terminal "
+            "--mcp --mcp-client-registration f916b356\n"
+        ).encode()
+        self.runtime.require_idle()
+
+    def test_unrelated_process_on_the_same_volume_is_ignored(self):
+        self.processes = f"321 {self.app}.backup/Contents/MacOS/JTS Terminal --mcp\n".encode()
+        self.runtime.require_idle()
 
     def test_signer_success_without_exact_entitlements_does_not_pass(self):
         self.actual[self.askpass][GET_TASK_ALLOW] = True

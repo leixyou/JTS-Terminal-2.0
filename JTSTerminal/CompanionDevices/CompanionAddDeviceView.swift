@@ -5,12 +5,15 @@ import JTSCompanionDevices
 struct CompanionAddDeviceView: View {
     let model: CompanionDevicesModel
     let language: AppLanguage
+    var embedded: Bool = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var name = ""
     @State private var relay = ""
     @State private var publicKey = ""
     @State private var compatibility = false
     @State private var enrollmentBundle = ""
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
     private func t(_ en: String, _ zh: String) -> String { language.localized(en, zh) }
     private var key: Data? {
         let text = publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -68,8 +71,10 @@ struct CompanionAddDeviceView: View {
                 }.keyboardShortcut(.defaultAction)
                     .disabled(model.busy || fingerprint == nil || name.trimmingCharacters(in: .whitespaces).isEmpty || relay.isEmpty)
             }
-        }.padding(22).frame(width: 620)
-            .interactiveDismissDisabled(model.busy)
+        }.padding(embedded ? 18 : 22)
+        .frame(width: embedded ? nil : 620)
+        .background(palette.windowBackground)
+        .interactiveDismissDisabled(model.busy)
             .onChange(of: enrollmentBundle) { _, value in
                 guard value.utf8.count <= 16384, let bytes = value.data(using: .utf8),
                       let json = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],

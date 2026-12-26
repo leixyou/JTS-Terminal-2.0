@@ -1,6 +1,7 @@
 #if ENABLE_RDP_2
 import AppKit
 import Combine
+import JTSCompanionDevices
 import SwiftUI
 
 /// Windows present app-owned sessions. Closing a window never tears down a
@@ -219,9 +220,14 @@ private struct RDPDesktopWindowContent: View {
     let openProperties: () -> Void
     let toggleFullScreen: () -> Void
     @ObservedObject private var companion = CompanionDesktopRuntime.shared
+    @State private var devices = CompanionDevicesModel.shared
     @State private var route: CompanionDesktopRoutePreference = .rdp
     @State private var routeError: String?
+    @State private var activeTransportLabel: String?
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage(AppLanguage.storageKey) private var languageRawValue = AppLanguage.defaultLanguage.rawValue
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
     private var language: AppLanguage {
         AppLanguage(rawValue: languageRawValue) ?? .defaultLanguage
@@ -232,11 +238,18 @@ private struct RDPDesktopWindowContent: View {
             // An in-window bar rather than a window toolbar: the coordinator
             // owns this window's frame and autosave, and a bridged toolbar
             // would change the content height it restores.
-            routePicker
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(.bar)
-            Divider()
+            HStack(spacing: 10) {
+                Spacer(minLength: 8)
+                routePicker
+                if route == .companion, let activeTransportLabel {
+                    ObsidianStatusPill(text: activeTransportLabel, tone: activeTransportLabel.contains("LAN") || activeTransportLabel.contains("局域网") ? .emerald : .ai, dot: true)
+                }
+                Spacer(minLength: 8)
+            }
+            .padding(.vertical, 7)
+            .padding(.horizontal, 12)
+            .background(palette.subBarBackground)
+            Rectangle().fill(palette.hairline).frame(height: 1)
             if let routeError {
                 Label(
                     language.localized(
@@ -263,11 +276,24 @@ private struct RDPDesktopWindowContent: View {
         }
             .environment(\.appLanguage, language)
             .accessibilityIdentifier("rdp-independent-desktop")
-            .task { if let binding = try? await companion.route(for: target) { route = binding.effectiveDesktopRoute } }
+            .task { await syncRouteAndTransport() }
             .onReceive(NotificationCenter.default.publisher(for: .jtsCompanionTargetRouteChanged)) { notification in
                 guard notification.object as? UUID == target.targetID else { return }
-                Task { if let binding = try? await companion.route(for: target) { route = binding.effectiveDesktopRoute } }
+                Task { await syncRouteAndTransport() }
             }
+    }
+
+    private func syncRouteAndTransport() async {
+        await devices.refresh()
+        if let binding = try? await companion.route(for: target) {
+            route = binding.effectiveDesktopRoute
+            if let device = devices.snapshot?.devices.first(where: { $0.id == binding.deviceID }) {
+                let resolved = devices.routes[device.id]?.activeResolvedRoute ?? device.primaryRoute
+                activeTransportLabel = resolved == .direct
+                    ? language.localized("LAN Direct", "局域网直连")
+                    : language.localized("Relay", "公网中继")
+            }
+        }
     }
 
     private var routePicker: some View {

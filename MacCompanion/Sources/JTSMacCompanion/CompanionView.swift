@@ -4,6 +4,7 @@ import SwiftUI
 struct CompanionView: View {
     @ObservedObject var server: CompanionServer
     @ObservedObject var nativeServer: NativeRelayHostRuntime
+    @ObservedObject var updater: CompanionUpdater
     @AppStorage("companion.preferred-sharing-mode.v1") private var sharingMode = "native"
     @State private var copied = false
     @State private var showingInvitation = false
@@ -149,6 +150,7 @@ struct CompanionView: View {
                     }
                 }
                 }
+                CompanionUpdateView(updater: updater)
             }.formStyle(.grouped)
         }
         .frame(minWidth: 580, minHeight: 520)
@@ -160,6 +162,7 @@ struct CompanionView: View {
             Text("登录此 Mac 后，程序会自动打开；屏幕录制权限有效时，已授权电脑可直接查看桌面。开启远程控制且已授权辅助功能时也可操作键鼠。你可以随时在菜单栏停止共享。")
         }
         .onChange(of: server.invitationCode) { _, _ in copied = false; showingInvitation = false }
+        .onAppear { updater.adoptRelayOrigin(nativeServer.trust?.relayOrigin) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             server.refreshPermissions()
         }

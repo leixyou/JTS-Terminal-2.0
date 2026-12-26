@@ -10,6 +10,8 @@ struct CompanionDesktopWorkspace: View {
     @State private var fit = true
     @State private var error: String?
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
     private var session: CompanionDesktopSession? { runtime.sessions[target.targetID] }
     var body: some View {
         VStack(spacing: 0) {
@@ -42,14 +44,22 @@ struct CompanionDesktopWorkspace: View {
                 }
                 Button(language.localized("Connect", "连接")) {
                     Task { do { _ = try await runtime.open(target: target); error = nil } catch { self.error = runtime.safeCode(error) } }
-                }.disabled(session != nil && session?.status != "disconnected")
+                }
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+                .disabled(session != nil && session?.status != "disconnected")
                 Toggle(language.localized("Fit", "适应窗口"), isOn: $fit).toggleStyle(.button)
                 Button(language.localized("Full Screen", "全屏"), action: toggleFullScreen)
+                    .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                 Button(language.localized("Stop", "紧急停止")) { Task { await RDPDesktopRuntimeStore.shared.emergencyStop(targetID: target.targetID) } }
-                Button(language.localized("Disconnect", "断开")) { Task { await runtime.close(targetID: target.targetID) } }.disabled(session == nil)
+                    .buttonStyle(ObsidianButtonStyle(tone: .danger, compact: true))
+                Button(language.localized("Disconnect", "断开")) { Task { await runtime.close(targetID: target.targetID) } }
+                    .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                    .disabled(session == nil)
             }
-            .controlSize(.small).padding(10)
-            Divider()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(palette.topBarBackground)
+            Rectangle().fill(palette.hairline).frame(height: 1)
             if let message = error ?? session?.errorCode {
                 Text(message).font(.caption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(8)
             }
@@ -61,16 +71,18 @@ struct CompanionDesktopWorkspace: View {
                     .frame(width: geometry.size.width, height: geometry.size.height)
                 } else {
                     VStack(spacing: 12) {
-                        Image(systemName: "desktopcomputer").font(.system(size: 44)).foregroundStyle(.secondary)
-                        Text(status).font(.title3)
-                        Text(language.localized("Companion desktop uses the encrypted relay. Windows RDP is not required.",
-                            "Companion 桌面通过加密中转连接，无需开启 Windows RDP。"))
-                            .foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Image(systemName: "desktopcomputer").font(.system(size: 40)).foregroundStyle(palette.humanAccent)
+                        Text(status).font(.system(size: 16, weight: .semibold)).foregroundStyle(palette.primaryText)
+                        Text(language.localized("Companion desktop uses pinned mTLS over LAN Direct or an encrypted relay. Windows RDP is not required.",
+                            "Companion 桌面通过局域网直连或加密中转的双向固定 mTLS 连接，无需开启 Windows RDP。"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.secondaryText)
+                            .multilineTextAlignment(.center)
+                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(palette.windowBackground)
     }
     private var status: String {
         let code = session?.status ?? "disconnected"

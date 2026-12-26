@@ -3,7 +3,8 @@ import Foundation
 /// Production transport factory. Missing/incorrect peer pins, ALPN or lane bindings fail closed.
 /// It does not persist keys or authorize the application's commands; callers still enforce grants.
 public struct PinnedTLSChannelFactory: CompanionSecureChannelFactory {
-    public init() {}
+    public let alpn: String
+    public init(alpn: String = "jts-relay-v1") { self.alpn = alpn }
 
     public func authenticate(carrier: any RelayByteCarrier, identity: RelayIdentity,
                              peer: PairedCompanionDevice,
@@ -36,7 +37,8 @@ public struct PinnedTLSChannelFactory: CompanionSecureChannelFactory {
         }
         let channel: PinnedTLSChannel
         do {
-            channel = try PinnedTLSChannel(carrier: carrier, identity: identity, peer: peer, binding: binding, server: server)
+            channel = try PinnedTLSChannel(carrier: carrier, identity: identity, peer: peer,
+                                           binding: binding, server: server, alpn: alpn)
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask { try await channel.establish() }
                 group.addTask {
@@ -67,11 +69,12 @@ actor PinnedTLSChannel: CompanionSecureChannel {
     private var outputWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(carrier: any RelayByteCarrier, identity: RelayIdentity,
-         peer: PairedCompanionDevice, binding: CompanionLaneBinding, server: Bool = false) throws {
+         peer: PairedCompanionDevice, binding: CompanionLaneBinding, server: Bool = false,
+         alpn: String = "jts-relay-v1") throws {
         self.carrier = carrier
         self.binding = binding
         engine = try PinnedTLSEngine(identity: identity, peerSPKI: peer.publicKeySPKI,
-                                    allowTLS12: peer.allowWindows10TLS12, server: server)
+                                    allowTLS12: peer.allowWindows10TLS12, server: server, alpn: alpn)
     }
 
     func establish() async throws {

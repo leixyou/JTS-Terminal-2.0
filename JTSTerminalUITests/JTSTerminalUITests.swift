@@ -154,14 +154,13 @@ final class JTSTerminalUITests: XCTestCase {
         openButton.click()
 
         let terminal = app.descendants(matching: .any)["swiftterm-pty-view"]
-        let fallbackTerminal = app.descendants(matching: .any)["terminal-pty-view"]
         let paneNameButton = app.buttons["terminal-mcp-pane-name-button"]
         let paneControlToggle = app.switches["terminal-mcp-control-toggle"]
         let sshTab = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "SSH:")).firstMatch
         let deadline = Date().addingTimeInterval(8)
 
         while Date() < deadline {
-            if terminal.exists || fallbackTerminal.exists || paneNameButton.exists || paneControlToggle.exists || sshTab.exists {
+            if terminal.exists || paneNameButton.exists || paneControlToggle.exists || sshTab.exists {
                 return
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.25))

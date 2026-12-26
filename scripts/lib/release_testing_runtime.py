@@ -377,9 +377,6 @@ def _verify_release_testing_identity(
             "com.apple.security.files.user-selected.read-write": True,
             "com.apple.security.get-task-allow": True,
             "com.apple.security.files.downloads.read-write": True,
-            "com.apple.security.assets.pictures.read-write": True,
-            "com.apple.security.assets.music.read-write": True,
-            "com.apple.security.assets.movies.read-write": True,
             "com.apple.security.network.client": True,
             "com.apple.security.network.server": True,
         }

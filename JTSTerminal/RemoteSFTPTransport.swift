@@ -99,7 +99,16 @@ struct RemoteSFTPTransport {
             lowercased.contains("input/output error") ||
             lowercased.contains("no such file or directory") ||
             lowercased.contains("not a regular file") ||
+            lowercased.contains("is a directory") ||
+            lowercased.contains("file exists") ||
             lowercased.contains("connection closed") ||
+            lowercased.contains("unable to resume") ||
+            lowercased.contains("destination file same size or larger") ||
+            lowercased.contains("invalid command") ||
+            lowercased.hasPrefix("resume ") ||
+            lowercased.hasPrefix("dest open ") ||
+            lowercased.hasPrefix("remote open(") ||
+            lowercased.hasPrefix("local open(") ||
             lowercased.hasPrefix("couldn't ") ||
             lowercased.hasPrefix("cannot ") ||
             lowercased.hasPrefix("stat ") ||

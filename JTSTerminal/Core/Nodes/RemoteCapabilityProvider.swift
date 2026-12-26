@@ -26,10 +26,13 @@ nonisolated struct RemoteTargetDescriptor: Codable, Equatable, Sendable {
 
 extension RemoteSession {
     var remoteTargetDescriptor: RemoteTargetDescriptor {
-        let capabilities: Set<RemoteCapability>
+        var capabilities: Set<RemoteCapability>
         switch connectionType {
         case .ssh:
             capabilities = [.discovery, .commandExecution, .fileAccess]
+            if mcpAllowSudo {
+                capabilities.insert(.elevation)
+            }
         case .localShell:
             capabilities = [.discovery, .commandExecution]
         case .macDesktop:

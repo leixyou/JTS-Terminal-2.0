@@ -8,7 +8,7 @@
 
 #define JTS_TLS_BUFFER_LIMIT (128 * 1024)
 #define JTS_TLS_CHUNK_LIMIT (64 * 1024)
-static const unsigned char jts_alpn[] = {12, 'j','t','s','-','r','e','l','a','y','-','v','1'};
+#define JTS_TLS_MAX_ALPN 32
 
 struct JTSPinnedTLS {
     SSL_CTX *context;
@@ -16,6 +16,9 @@ struct JTSPinnedTLS {
     BIO *incoming;
     BIO *outgoing;
     unsigned char peer_pin[32];
+    unsigned char alpn_wire[1 + JTS_TLS_MAX_ALPN];
+    size_t alpn_wire_length;
+    int require_peer_cert;
     int authenticated;
     int failed;
 };
@@ -52,8 +55,11 @@ static int verify_pinned_peer(int preverified, X509_STORE_CTX *store) {
 
 static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *out_length,
                        const unsigned char *input, unsigned int input_length, void *argument) {
-    (void)ssl; (void)argument;
-    return SSL_select_next_proto((unsigned char **)out, out_length, jts_alpn, sizeof(jts_alpn),
+    (void)ssl;
+    const JTSPinnedTLS *tls = (const JTSPinnedTLS *)argument;
+    if (!tls || tls->alpn_wire_length < 2) return SSL_TLSEXT_ERR_ALERT_FATAL;
+    return SSL_select_next_proto((unsigned char **)out, out_length, tls->alpn_wire,
+                                 (unsigned int)tls->alpn_wire_length,
                                  input, input_length) == OPENSSL_NPN_NEGOTIATED
         ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
 }
@@ -90,14 +96,34 @@ static X509 *identity_certificate(EVP_PKEY *key) {
 
 JTSPinnedTLS *jts_tls_create(const uint8_t *private_der, size_t private_length,
                            const uint8_t peer_spki_sha256[32], int allow_tls12, int server) {
-    if (!private_der || !peer_spki_sha256 || private_length == 0 || private_length > 4096) return NULL;
+    return jts_tls_create_ex(private_der, private_length, peer_spki_sha256,
+                             allow_tls12, server, "jts-relay-v1", 1);
+}
+
+JTSPinnedTLS *jts_tls_create_ex(const uint8_t *private_der, size_t private_length,
+                                const uint8_t peer_spki_sha256[32], int allow_tls12,
+                                int server, const char *alpn, int require_peer_cert) {
+    if (!private_der || private_length == 0 || private_length > 4096 || !alpn) return NULL;
+    /* Clients must always pin the server identity; only server-side direct enrollment may omit client certs. */
+    int enforce_peer = server ? (require_peer_cert ? 1 : 0) : 1;
+    if (enforce_peer && !peer_spki_sha256) return NULL;
+    size_t alpn_len = strlen(alpn);
+    if (alpn_len == 0 || alpn_len > JTS_TLS_MAX_ALPN) return NULL;
+    for (size_t i = 0; i < alpn_len; ++i) {
+        unsigned char c = (unsigned char)alpn[i];
+        if (c < 0x21 || c > 0x7E) return NULL;
+    }
     const unsigned char *cursor = private_der;
     EVP_PKEY *key = d2i_AutoPrivateKey(NULL, &cursor, (long)private_length);
     if (!is_p256(key) || cursor != private_der + private_length) { EVP_PKEY_free(key); return NULL; }
     X509 *certificate = identity_certificate(key);
     JTSPinnedTLS *tls = OPENSSL_zalloc(sizeof(*tls));
     if (!certificate || !tls) goto fail;
-    memcpy(tls->peer_pin, peer_spki_sha256, 32);
+    if (enforce_peer) memcpy(tls->peer_pin, peer_spki_sha256, 32);
+    tls->require_peer_cert = enforce_peer;
+    tls->alpn_wire[0] = (unsigned char)alpn_len;
+    memcpy(tls->alpn_wire + 1, alpn, alpn_len);
+    tls->alpn_wire_length = 1 + alpn_len;
     tls->context = SSL_CTX_new(TLS_method());
     if (!tls->context ||
         SSL_CTX_set_min_proto_version(tls->context, allow_tls12 ? TLS1_2_VERSION : TLS1_3_VERSION) != 1 ||
@@ -111,9 +137,13 @@ JTSPinnedTLS *jts_tls_create(const uint8_t *private_der, size_t private_length,
     SSL_CTX_set_options(tls->context, SSL_OP_NO_COMPRESSION | SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
     SSL_CTX_set_session_cache_mode(tls->context, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_num_tickets(tls->context, 0);
-    SSL_CTX_set_verify(tls->context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, verify_pinned_peer);
-    SSL_CTX_set_verify_depth(tls->context, 2);
-    if (server) SSL_CTX_set_alpn_select_cb(tls->context, select_alpn, NULL);
+    if (enforce_peer) {
+        SSL_CTX_set_verify(tls->context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, verify_pinned_peer);
+        SSL_CTX_set_verify_depth(tls->context, 2);
+    } else {
+        SSL_CTX_set_verify(tls->context, SSL_VERIFY_NONE, NULL);
+    }
+    if (server) SSL_CTX_set_alpn_select_cb(tls->context, select_alpn, tls);
     tls->ssl = SSL_new(tls->context);
     tls->incoming = BIO_new(BIO_s_mem());
     tls->outgoing = BIO_new(BIO_s_mem());
@@ -126,7 +156,7 @@ JTSPinnedTLS *jts_tls_create(const uint8_t *private_der, size_t private_length,
     if (server) SSL_set_accept_state(tls->ssl);
     else {
         SSL_set_connect_state(tls->ssl);
-        if (SSL_set_alpn_protos(tls->ssl, jts_alpn, sizeof(jts_alpn)) != 0) goto fail;
+        if (SSL_set_alpn_protos(tls->ssl, tls->alpn_wire, (unsigned int)tls->alpn_wire_length) != 0) goto fail;
     }
     X509_free(certificate);
     EVP_PKEY_free(key);
@@ -164,11 +194,15 @@ int jts_tls_handshake(JTSPinnedTLS *tls) {
         const unsigned char *alpn = NULL;
         unsigned int length = 0;
         SSL_get0_alpn_selected(tls->ssl, &alpn, &length);
-        X509 *peer = SSL_get1_peer_certificate(tls->ssl);
-        int accepted = peer && SSL_get_verify_result(tls->ssl) == X509_V_OK &&
-            length == sizeof(jts_alpn) - 1 && CRYPTO_memcmp(alpn, jts_alpn + 1, length) == 0;
-        X509_free(peer);
-        if (!accepted) { tls->failed = 1; return -1; }
+        int alpn_ok = tls->alpn_wire_length >= 2 && length == (unsigned int)(tls->alpn_wire_length - 1) &&
+            CRYPTO_memcmp(alpn, tls->alpn_wire + 1, length) == 0;
+        int peer_ok = 1;
+        if (tls->require_peer_cert) {
+            X509 *peer = SSL_get1_peer_certificate(tls->ssl);
+            peer_ok = peer && SSL_get_verify_result(tls->ssl) == X509_V_OK;
+            X509_free(peer);
+        }
+        if (!alpn_ok || !peer_ok) { tls->failed = 1; return -1; }
         tls->authenticated = 1;
     }
     return status;

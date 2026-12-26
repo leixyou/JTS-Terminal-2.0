@@ -20,7 +20,7 @@ actor CompanionLaneServiceRuntime {
     private var opening: Task<CompanionIPCLaneState, Error>?
     private var heartbeat: Task<Void, Never>?
 
-    init(factory: @escaping Factory = { try PinnedCompanionLaneRuntimeSession($0) },
+    init(factory: @escaping Factory = { try CompanionLaneRuntimeSessionFactory.make($0) },
          openTimeout: UInt64 = 50_000_000_000, heartbeatInterval: UInt64 = 20_000_000_000) {
         self.factory = factory; self.openTimeout = openTimeout; self.heartbeatInterval = heartbeatInterval
     }

@@ -17,6 +17,8 @@ nonisolated enum MCPClientKind: CaseIterable, Equatable, Hashable {
     case claudeCLI
     case grokCLI
     case cursor
+    case geminiDesktop
+    case deepSeekHarness
 
     static let registrationDisplayOrder: [MCPClientKind] = [
         .claudeDesktop,
@@ -25,7 +27,9 @@ nonisolated enum MCPClientKind: CaseIterable, Equatable, Hashable {
         .codexDesktop,
         .codexCLI,
         .grokCLI,
-        .antigravity
+        .geminiDesktop,
+        .antigravity,
+        .deepSeekHarness
     ]
 
     var displayName: String {
@@ -44,6 +48,10 @@ nonisolated enum MCPClientKind: CaseIterable, Equatable, Hashable {
             return "Grok CLI"
         case .cursor:
             return "Cursor"
+        case .geminiDesktop:
+            return "Gemini Desktop"
+        case .deepSeekHarness:
+            return "DeepSeek Harness"
         }
     }
 
@@ -63,7 +71,23 @@ nonisolated enum MCPClientKind: CaseIterable, Equatable, Hashable {
             return "grok-cli"
         case .cursor:
             return "cursor"
+        case .geminiDesktop:
+            return "gemini-desktop"
+        case .deepSeekHarness:
+            return "deepseek-harness"
         }
+    }
+
+    /// Gemini Desktop (`Gemini.app`) launches stdio MCP commands inside macOS
+    /// `/usr/bin/sandbox-exec`, which terminates executables signed with
+    /// `com.apple.security.app-sandbox` (`SIGTRAP`). It therefore requires the
+    /// non-sandboxed GitHub Releases Direct edition.
+    var requiresUnsandboxedRuntime: Bool {
+        self == .geminiDesktop
+    }
+
+    func isSupported(isSandboxed: Bool) -> Bool {
+        !requiresUnsandboxedRuntime || !isSandboxed
     }
 }
 
@@ -113,12 +137,21 @@ nonisolated struct MCPClientRegistrationResult: Equatable {
     let registrationID: String
 
     var displayMessage: String {
-        "JTS Terminal configured \(client.displayName) automatically. Restart \(client.displayName) or start a new session to reload tools."
+        if client == .geminiDesktop {
+            return "JTS Terminal configured \(client.displayName) automatically (~/.gemini/config/mcp_config.json, shared with Antigravity 2.0 using stdio). Fully quit (⌘Q) and reopen \(client.displayName) to reload tools. If \(client.displayName) restricts local access for jts-terminal, enable Full File Access for it under Connectors."
+        }
+        return "JTS Terminal configured \(client.displayName) automatically. Restart \(client.displayName) or start a new session to reload tools."
     }
 
     @MainActor
     func displayMessage(language: AppLanguage) -> String {
-        language.localized(
+        if client == .geminiDesktop {
+            return language.localized(
+                displayMessage,
+                "JTS Terminal 已自动完成 \(client.displayName) 配置（~/.gemini/config/mcp_config.json，与 Antigravity 2.0 共用同一条 stdio 配置）。请完全退出（⌘Q）并重新打开 \(client.displayName) 以重新加载工具。如果 Gemini 限制了 jts-terminal 的本地访问，请在连接器中为其开启「完全文件访问」。"
+            )
+        }
+        return language.localized(
             displayMessage,
             "JTS Terminal 已自动完成 \(client.displayName) 配置。请重启 \(client.displayName) 或开启新会话以重新加载工具。"
         )
@@ -458,9 +491,285 @@ nonisolated enum MCPClientConfiguration {
     }
 }
 
+/// DeepSeek Harness stores MCP servers as Loader plugin rows inside a profile
+/// patch instead of an `mcpServers` JSON/TOML document, and its desktop
+/// profile is managed by the Electron application. JTS Terminal therefore owns
+/// a small JSON entry list and appends one stable `cordis:include` pointer to
+/// the profile patch. Token rotation rewrites only the JTS-owned JSON file and
+/// never edits unrelated user YAML.
+nonisolated enum MCPDeepSeekHarnessConfiguration {
+    static let profileName = "desktop"
+    static let includeEntryID = "jts-terminal-mcp"
+    static let serverEntryID = "jts-terminal-mcp-server"
+    static let clientPackage = "@deepseek-ai/dsh-mcp-client"
+    static let profilePatchFileName = "cordis.patch.yml"
+    static let configurationFileName = "jts-terminal-mcp.json"
+    static let toolCallTimeoutMilliseconds = 300_000
+
+    static func profileDirectoryURL(homeDirectory: URL) -> URL {
+        homeDirectory
+            .appendingPathComponent(".dsh", isDirectory: true)
+            .appendingPathComponent("profiles", isDirectory: true)
+            .appendingPathComponent(profileName, isDirectory: true)
+    }
+
+    static func patchURL(homeDirectory: URL) -> URL {
+        profileDirectoryURL(homeDirectory: homeDirectory)
+            .appendingPathComponent(profilePatchFileName)
+    }
+
+    static func configurationURL(homeDirectory: URL) -> URL {
+        profileDirectoryURL(homeDirectory: homeDirectory)
+            .appendingPathComponent(configurationFileName)
+    }
+
+    static func arguments(registrationID: String) -> [String] {
+        ["--mcp", "--mcp-client-registration", registrationID]
+    }
+
+    static func serverEntry(
+        commandPath: String,
+        arguments: [String]
+    ) -> [String: Any] {
+        let configuration: [String: Any] = [
+            "serverName": MCPClientRegistrar.serverName,
+            "transport": "stdio",
+            "command": commandPath,
+            "args": arguments,
+            "toolCallTimeoutMs": toolCallTimeoutMilliseconds,
+            "failOnStartupError": false
+        ]
+        return [
+            "id": serverEntryID,
+            "name": clientPackage,
+            "config": configuration
+        ]
+    }
+
+    enum IncludeRowState: Equatable {
+        case missing
+        case canonical
+        case conflicting(String)
+    }
+
+    /// Scans the profile patch for the single stable include row. Only the
+    /// block-style YAML written by this app is accepted; anything that already
+    /// mentions the expected path but cannot be recognized fails closed instead
+    /// of risking a duplicate row.
+    static func includeRowState(
+        in text: String,
+        expectedPath: String
+    ) -> IncludeRowState {
+        let lines = text
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var idLines: [Int] = []
+        for (index, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+            let candidate: String
+            if trimmed.hasPrefix("- ") {
+                candidate = String(trimmed.dropFirst(2))
+                    .trimmingCharacters(in: .whitespaces)
+            } else if trimmed == "-" {
+                continue
+            } else {
+                candidate = trimmed
+            }
+            if keyValue(candidate, key: "id") == includeEntryID {
+                idLines.append(index)
+            }
+        }
+
+        guard let start = idLines.first else {
+            let mentionsPath = lines.contains { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                return !trimmed.isEmpty
+                    && !trimmed.hasPrefix("#")
+                    && trimmed.contains(expectedPath)
+            }
+            return mentionsPath
+                ? .conflicting(
+                    "the profile already references the JTS Terminal include path without the expected '\(includeEntryID)' entry id"
+                )
+                : .missing
+        }
+        guard idLines.count == 1 else {
+            return .conflicting(
+                "the profile contains more than one '\(includeEntryID)' entry"
+            )
+        }
+
+        let startIndent = indentation(of: lines[start])
+        var name: String?
+        var path: String?
+        var index = start + 1
+        while index < lines.count {
+            let raw = lines[index]
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                index += 1
+                continue
+            }
+            if indentation(of: raw) <= startIndent {
+                break
+            }
+            if let value = keyValue(trimmed, key: "name") {
+                name = value
+            }
+            if let value = keyValue(trimmed, key: "path") {
+                path = value
+            }
+            index += 1
+        }
+
+        guard name == "cordis:include" else {
+            return .conflicting(
+                "the '\(includeEntryID)' entry is not a cordis:include row"
+            )
+        }
+        guard path == expectedPath else {
+            return .conflicting(
+                "the '\(includeEntryID)' entry points at \(path ?? "<missing path>") instead of \(expectedPath)"
+            )
+        }
+        return .canonical
+    }
+
+    static func appendingIncludeRow(
+        to text: String,
+        configurationPath: String,
+        patchPath: String
+    ) throws -> String {
+        let block = includePatchText(configurationPath: configurationPath)
+        let meaningful = text
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        if meaningful.isEmpty || meaningful == ["[]"] {
+            return block + "\n"
+        }
+        guard let first = meaningful.first,
+              first == "-" || first.hasPrefix("- ") else {
+            throw MCPClientRegistrationError.unsupportedDeepSeekHarnessProfile(
+                path: patchPath
+            )
+        }
+
+        var updated = text
+        if !updated.hasSuffix("\n") {
+            updated += "\n"
+        }
+        if !updated.hasSuffix("\n\n") {
+            updated += "\n"
+        }
+        return updated + block + "\n"
+    }
+
+    static func includePatchText(configurationPath: String) -> String {
+        """
+        # JTS Terminal: DeepSeek Harness MCP bridge (managed by JTS Terminal)
+        - insert:
+            - id: \(includeEntryID)
+              name: cordis:include
+              config:
+                path: \(yamlDoubleQuoted(configurationPath))
+                initial: []
+        """
+    }
+
+    static func yamlDoubleQuoted(_ value: String) -> String {
+        var escaped = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 92:
+                escaped += "\\\\"
+            case 34:
+                escaped += "\\\""
+            case 10:
+                escaped += "\\n"
+            case 13:
+                escaped += "\\r"
+            case 9:
+                escaped += "\\t"
+            default:
+                escaped.unicodeScalars.append(scalar)
+            }
+        }
+        return escaped + "\""
+    }
+
+    private static func keyValue(_ line: String, key: String) -> String? {
+        let prefix = "\(key):"
+        guard line.hasPrefix(prefix) else { return nil }
+        let rawValue = line
+            .dropFirst(prefix.count)
+            .trimmingCharacters(in: .whitespaces)
+        return yamlScalar(rawValue)
+    }
+
+    private static func yamlScalar(_ value: String) -> String {
+        if value.count >= 2,
+           value.hasPrefix("\""),
+           value.hasSuffix("\"") {
+            return unescapeDoubleQuoted(
+                String(value.dropFirst().dropLast())
+            )
+        }
+        if value.count >= 2,
+           value.hasPrefix("'"),
+           value.hasSuffix("'") {
+            return String(value.dropFirst().dropLast())
+                .replacingOccurrences(of: "''", with: "'")
+        }
+        if let comment = value.range(of: " #") {
+            return String(value[..<comment.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
+        }
+        return value
+    }
+
+    private static func unescapeDoubleQuoted(_ value: String) -> String {
+        var output = ""
+        var iterator = value.makeIterator()
+        while let character = iterator.next() {
+            guard character == "\\" else {
+                output.append(character)
+                continue
+            }
+            guard let escaped = iterator.next() else {
+                output.append(character)
+                continue
+            }
+            switch escaped {
+            case "\\":
+                output.append("\\")
+            case "\"":
+                output.append("\"")
+            case "/":
+                output.append("/")
+            case "n":
+                output.append("\n")
+            case "r":
+                output.append("\r")
+            case "t":
+                output.append("\t")
+            default:
+                output.append(escaped)
+            }
+        }
+        return output
+    }
+
+    private static func indentation(of line: String) -> Int {
+        line.prefix { $0 == " " || $0 == "\t" }.count
+    }
+}
+
 nonisolated enum MCPClientRegistrationError: LocalizedError {
     case invalidJSON(path: String)
     case invalidConfigShape(path: String)
+    case invalidJSONArray(path: String)
     case unsafeConfigurationTopology(path: String)
     case insecurePermissions(path: String)
     case commitRecoveryRequired(path: String, recoveryPath: String)
@@ -468,6 +777,9 @@ nonisolated enum MCPClientRegistrationError: LocalizedError {
         expectedDirectory: String,
         selectedDirectory: String
     )
+    case deepSeekHarnessProfileMissing(path: String)
+    case deepSeekHarnessConfigurationConflict(path: String, reason: String)
+    case unsupportedDeepSeekHarnessProfile(path: String)
     case unsupportedTOMLEntry(path: String)
 
     var errorDescription: String? {
@@ -486,6 +798,11 @@ nonisolated enum MCPClientRegistrationError: LocalizedError {
             return AppLanguage.localizedForStoredLanguage(
                 "MCP config has an unexpected structure, so JTS Terminal left it unchanged: \(path). The file and its mcpServers or permissions entries must be JSON objects.",
                 "MCP 配置结构不符合预期，JTS Terminal 未修改它：\(path)。文件本身以及其中的 mcpServers 或 permissions 都必须是 JSON 对象。"
+            )
+        case .invalidJSONArray(let path):
+            return AppLanguage.localizedForStoredLanguage(
+                "DeepSeek Harness MCP config must be a JSON array of plugin entries: \(path)",
+                "DeepSeek Harness MCP 配置必须是插件条目的 JSON 数组：\(path)"
             )
         case .unsafeConfigurationTopology(let path):
             return AppLanguage.localizedForStoredLanguage(
@@ -509,6 +826,21 @@ nonisolated enum MCPClientRegistrationError: LocalizedError {
             return AppLanguage.localizedForStoredLanguage(
                 "JTS Terminal only accepts the MCP client's canonical configuration directory. Expected \(expectedDirectory), received \(selectedDirectory). If that folder does not exist yet, open the AI client once so it creates it, then choose Configure again.",
                 "JTS Terminal 只接受 MCP 客户端的标准配置目录。应为 \(expectedDirectory)，实际为 \(selectedDirectory)。如果该目录还不存在，请先打开一次对应的 AI 客户端让它创建目录，然后再选择“配置”。"
+            )
+        case .deepSeekHarnessProfileMissing(let path):
+            return AppLanguage.localizedForStoredLanguage(
+                "DeepSeek Harness has not created its desktop profile at \(path) yet. Launch DeepSeek Harness once, then choose Configure again.",
+                "DeepSeek Harness 尚未在 \(path) 创建桌面配置目录。请先启动一次 DeepSeek Harness，然后再选择“配置”。"
+            )
+        case .deepSeekHarnessConfigurationConflict(let path, let reason):
+            return AppLanguage.localizedForStoredLanguage(
+                "JTS Terminal will not rewrite the DeepSeek Harness profile \(path): \(reason). Remove or repair the existing jts-terminal-mcp entry, then choose Configure again.",
+                "JTS Terminal 不会覆盖 DeepSeek Harness 配置文件 \(path)：\(reason)。请删除或修复现有的 jts-terminal-mcp 条目，然后再选择“配置”。"
+            )
+        case .unsupportedDeepSeekHarnessProfile(let path):
+            return AppLanguage.localizedForStoredLanguage(
+                "The DeepSeek Harness profile patch must be a YAML list of Loader patches: \(path)",
+                "DeepSeek Harness 配置补丁必须是 Loader 补丁的 YAML 列表：\(path)"
             )
         }
     }
@@ -633,11 +965,20 @@ nonisolated struct MCPClientRegistrar {
             .appendingPathComponent(".claude.json")
     }
 
-    var antigravityConfigURL: URL {
+    /// Canonical MCP config shared by Antigravity 2.0 and Gemini Desktop
+    /// (`~/.gemini/config/mcp_config.json`). Both clients consume the same
+    /// stdio `mcpServers.jts-terminal` entry; Gemini Desktop requires the
+    /// non-sandboxed Direct edition because `Gemini.app` runs stdio servers
+    /// inside `/usr/bin/sandbox-exec`.
+    var geminiDesktopConfigURL: URL {
         homeDirectory
             .appendingPathComponent(".gemini", isDirectory: true)
-            .appendingPathComponent("antigravity", isDirectory: true)
+            .appendingPathComponent("config", isDirectory: true)
             .appendingPathComponent("mcp_config.json")
+    }
+
+    var antigravityConfigURL: URL {
+        geminiDesktopConfigURL
     }
 
     /// User-scope Cursor MCP config for the Cursor IDE and Cursor Agent CLI.
@@ -646,6 +987,27 @@ nonisolated struct MCPClientRegistrar {
         homeDirectory
             .appendingPathComponent(".cursor", isDirectory: true)
             .appendingPathComponent("mcp.json")
+    }
+
+    /// DSH's desktop profile manages MCP servers as Loader rows. JTS Terminal
+    /// registers itself through a JTS-owned JSON entry list plus one stable
+    /// `cordis:include` pointer in the profile patch.
+    var deepSeekHarnessProfileDirectoryURL: URL {
+        MCPDeepSeekHarnessConfiguration.profileDirectoryURL(
+            homeDirectory: homeDirectory
+        )
+    }
+
+    var deepSeekHarnessPatchURL: URL {
+        MCPDeepSeekHarnessConfiguration.patchURL(
+            homeDirectory: homeDirectory
+        )
+    }
+
+    var deepSeekHarnessConfigURL: URL {
+        MCPDeepSeekHarnessConfiguration.configurationURL(
+            homeDirectory: homeDirectory
+        )
     }
 
     func register(_ client: MCPClientKind, commandPath: String) throws -> MCPClientRegistrationResult {
@@ -672,6 +1034,18 @@ nonisolated struct MCPClientRegistrar {
             existingData: verifiedState.data
         )
 
+        if preview.client == .deepSeekHarness {
+            // DSH creates its own profile on first launch. JTS Terminal only
+            // registers into an existing profile and never creates ~/.dsh.
+            try requireDeepSeekHarnessProfileDirectory(
+                preview.destinationURL.deletingLastPathComponent()
+            )
+            // Reject a conflicting or unparseable profile patch before the
+            // registration identity is activated or the include JSON is written.
+            try validateDeepSeekHarnessIncludeRow(
+                configurationURL: preview.destinationURL
+            )
+        }
         try fileManager.createDirectory(
             at: preview.destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -689,6 +1063,11 @@ nonisolated struct MCPClientRegistrar {
             to: preview.destinationURL,
             expectedSnapshot: preview.configurationSnapshot
         )
+        if preview.client == .deepSeekHarness {
+            try ensureDeepSeekHarnessIncludeRow(
+                configurationURL: preview.destinationURL
+            )
+        }
         // The external config may not remain readable after this Powerbox
         // scope ends. A private completion receipt lets the menu remember that
         // this exact validated command and identity finished installing.
@@ -751,7 +1130,7 @@ nonisolated struct MCPClientRegistrar {
             let header = "[mcp_servers.\(Self.serverName)]"
             guard Self.tomlSection(named: header, in: text) != nil else { return nil }
             return Data(Self.replacingTOMLSection(named: header, in: text, with: "").utf8)
-        case .antigravity, .claudeDesktop, .claudeCLI, .cursor:
+        case .antigravity, .claudeDesktop, .claudeCLI, .cursor, .geminiDesktop:
             var root = try readJSONObject(data: data, path: path)
             guard var servers = root["mcpServers"] as? [String: Any],
                   servers[Self.serverName] != nil else {
@@ -761,6 +1140,28 @@ nonisolated struct MCPClientRegistrar {
             root["mcpServers"] = servers
             var updated = try JSONSerialization.data(
                 withJSONObject: root,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
+            updated.append(0x0A)
+            return updated
+        case .deepSeekHarness:
+            guard !data.isEmpty else { return nil }
+            let object: Any
+            do {
+                object = try JSONSerialization.jsonObject(with: data)
+            } catch {
+                throw MCPClientRegistrationError.invalidJSON(path: path)
+            }
+            guard var entries = object as? [[String: Any]] else {
+                throw MCPClientRegistrationError.invalidJSONArray(path: path)
+            }
+            let originalCount = entries.count
+            entries.removeAll {
+                $0["id"] as? String == MCPDeepSeekHarnessConfiguration.serverEntryID
+            }
+            guard entries.count != originalCount else { return nil }
+            var updated = try JSONSerialization.data(
+                withJSONObject: entries,
                 options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             )
             updated.append(0x0A)
@@ -781,6 +1182,8 @@ nonisolated struct MCPClientRegistrar {
         case .claudeDesktop: return claudeDesktopConfigURL
         case .claudeCLI: return claudeCLIConfigURL
         case .cursor: return cursorConfigURL
+        case .geminiDesktop: return geminiDesktopConfigURL
+        case .deepSeekHarness: return deepSeekHarnessConfigURL
         }
     }
 
@@ -1142,7 +1545,176 @@ nonisolated struct MCPClientRegistrar {
                 commandPath: commandPath,
                 requiresType: true
             )
+        case .geminiDesktop:
+            return jsonRegistrationStatus(
+                client: .geminiDesktop,
+                url: configurationURL,
+                commandPath: commandPath,
+                requiresType: false
+            )
+        case .deepSeekHarness:
+            return deepSeekHarnessRegistrationStatus(
+                client: .deepSeekHarness,
+                url: configurationURL,
+                commandPath: commandPath
+            )
         }
+    }
+
+    private func deepSeekHarnessRegistrationStatus(
+        client: MCPClientKind,
+        url: URL,
+        commandPath: String
+    ) -> MCPClientRegistrationStatus {
+        let path = url.path
+        let patchURL = url
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                MCPDeepSeekHarnessConfiguration.profilePatchFileName
+            )
+
+        let configurationState: ConfigurationFileState
+        do {
+            configurationState = try configurationFileState(at: url)
+        } catch PrivateFileSecurityError.operationFailed(_, let code)
+            where code == EACCES || code == EPERM {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .accessRequired
+            )
+        } catch {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .invalidConfiguration(error.localizedDescription)
+            )
+        }
+
+        let patchState: ConfigurationFileState
+        do {
+            patchState = try configurationFileState(at: patchURL)
+        } catch PrivateFileSecurityError.operationFailed(_, let code)
+            where code == EACCES || code == EPERM {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .accessRequired
+            )
+        } catch {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .invalidConfiguration(error.localizedDescription)
+            )
+        }
+        guard let configurationData = configurationState.data else {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .notRegistered
+            )
+        }
+
+        let entries: [[String: Any]]
+        do {
+            let object = try JSONSerialization.jsonObject(
+                with: configurationData
+            )
+            guard let array = object as? [[String: Any]] else {
+                return MCPClientRegistrationStatus(
+                    client: client,
+                    configPath: path,
+                    state: .invalidConfiguration(
+                        MCPClientRegistrationError.invalidJSONArray(path: path)
+                            .localizedDescription
+                    )
+                )
+            }
+            entries = array
+        } catch {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .invalidConfiguration(error.localizedDescription)
+            )
+        }
+
+        guard let entry = entries.first(where: {
+            $0["id"] as? String
+                == MCPDeepSeekHarnessConfiguration.serverEntryID
+        }) else {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .notRegistered
+            )
+        }
+
+        let patchText = patchState.data.flatMap {
+            String(data: $0, encoding: .utf8)
+        } ?? ""
+        let includeMatches: Bool
+        switch MCPDeepSeekHarnessConfiguration.includeRowState(
+            in: patchText,
+            expectedPath: path
+        ) {
+        case .canonical:
+            includeMatches = true
+        case .missing, .conflicting:
+            includeMatches = false
+        }
+
+        guard let configuration = entry["config"] as? [String: Any],
+              entry["name"] as? String
+                == MCPDeepSeekHarnessConfiguration.clientPackage,
+              configuration["serverName"] as? String == Self.serverName,
+              configuration["transport"] as? String == "stdio",
+              entry["disabled"] as? Bool != true else {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .needsUpdate
+            )
+        }
+
+        let expectedArguments: [String]
+        do {
+            guard let registration = try registrationRegistry.record(for: url)
+            else {
+                return MCPClientRegistrationStatus(
+                    client: client,
+                    configPath: path,
+                    state: .needsUpdate
+                )
+            }
+            expectedArguments = Self.arguments(
+                registrationID: registration.registrationID
+            )
+        } catch {
+            return MCPClientRegistrationStatus(
+                client: client,
+                configPath: path,
+                state: .invalidConfiguration(error.localizedDescription)
+            )
+        }
+
+        let configuredCommand = configuration["command"] as? String
+        let commandMatches = configuredCommand.map {
+            Self.commandMatchesRegistration(
+                configuredCommand: $0,
+                expectedCommand: commandPath,
+                fileManager: fileManager
+            )
+        } ?? false
+        let argsMatch = configuration["args"] as? [String] == expectedArguments
+        let isRegistered = includeMatches && commandMatches && argsMatch
+        return MCPClientRegistrationStatus(
+            client: client,
+            configPath: path,
+            state: isRegistered ? .registered : .needsUpdate,
+            verification: isRegistered ? .configuration : nil
+        )
     }
 
     func registerCodex(commandPath: String) throws -> MCPClientRegistrationResult {
@@ -1178,8 +1750,185 @@ nonisolated struct MCPClientRegistrar {
                 existingText = ""
             }
             return Data(try registeredTOMLText(for: preview, existingText: existingText).utf8)
-        case .antigravity, .claudeDesktop, .claudeCLI, .cursor:
+        case .antigravity, .claudeDesktop, .claudeCLI, .cursor, .geminiDesktop:
             return try registeredJSONData(for: preview, existingData: existingData)
+        case .deepSeekHarness:
+            return try deepSeekHarnessConfigurationData(
+                for: preview,
+                existingData: existingData
+            )
+        }
+    }
+
+    private func deepSeekHarnessConfigurationData(
+        for preview: MCPClientRegistrationPreview,
+        existingData: Data?
+    ) throws -> Data {
+        var entries: [[String: Any]] = []
+        if let existingData, !existingData.isEmpty {
+            let object: Any
+            do {
+                object = try JSONSerialization.jsonObject(with: existingData)
+            } catch {
+                throw MCPClientRegistrationError.invalidJSON(
+                    path: preview.destinationURL.path
+                )
+            }
+            guard let array = object as? [[String: Any]] else {
+                throw MCPClientRegistrationError.invalidJSONArray(
+                    path: preview.destinationURL.path
+                )
+            }
+            entries = array
+        }
+
+        let entry = MCPDeepSeekHarnessConfiguration.serverEntry(
+            commandPath: preview.commandPath,
+            arguments: preview.arguments
+        )
+        if let index = entries.firstIndex(where: {
+            $0["id"] as? String
+                == MCPDeepSeekHarnessConfiguration.serverEntryID
+        }) {
+            entries[index] = entry
+        } else {
+            entries.append(entry)
+        }
+
+        var data = try JSONSerialization.data(
+            withJSONObject: entries,
+            options: [.prettyPrinted, .sortedKeys]
+        )
+        data.append(0x0A)
+        return data
+    }
+
+    /// DSH owns the creation of `~/.dsh/profiles/desktop`. Registration only
+    /// proceeds when that profile already exists; an EACCES here is deliberately
+    /// surfaced as an authorization error so the menu can request the one
+    /// canonical-directory Powerbox grant instead of creating a parallel profile.
+    private func requireDeepSeekHarnessProfileDirectory(
+        _ directoryURL: URL
+    ) throws {
+        var status = stat()
+        let result = directoryURL.withUnsafeFileSystemRepresentation {
+            path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return lstat(path, &status)
+        }
+        if result == 0 {
+            guard status.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+                throw MCPClientRegistrationError
+                    .deepSeekHarnessProfileMissing(path: directoryURL.path)
+            }
+            return
+        }
+        let code = errno
+        if code == ENOENT {
+            throw MCPClientRegistrationError
+                .deepSeekHarnessProfileMissing(path: directoryURL.path)
+        }
+        throw PrivateFileSecurityError.operationFailed(
+            path: directoryURL.path,
+            code: code
+        )
+    }
+
+    /// Validates the profile patch without writing it. A conflicting entry or a
+    /// non-list document must fail before JTS Terminal touches any file.
+    private func validateDeepSeekHarnessIncludeRow(
+        configurationURL: URL
+    ) throws {
+        let patchURL = configurationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                MCPDeepSeekHarnessConfiguration.profilePatchFileName
+            )
+        let state = try configurationFileState(at: patchURL)
+        let text: String
+        if let data = state.data {
+            guard let decoded = String(data: data, encoding: .utf8) else {
+                throw MCPClientRegistrationError
+                    .unsupportedDeepSeekHarnessProfile(path: patchURL.path)
+            }
+            text = decoded
+        } else {
+            text = ""
+        }
+
+        switch MCPDeepSeekHarnessConfiguration.includeRowState(
+            in: text,
+            expectedPath: configurationURL.path
+        ) {
+        case .canonical:
+            return
+        case .conflicting(let reason):
+            throw MCPClientRegistrationError
+                .deepSeekHarnessConfigurationConflict(
+                    path: patchURL.path,
+                    reason: reason
+                )
+        case .missing:
+            // Validate the document shape now; the actual append happens after
+            // the include JSON carries a valid registration identity.
+            _ = try MCPDeepSeekHarnessConfiguration.appendingIncludeRow(
+                to: text,
+                configurationPath: configurationURL.path,
+                patchPath: patchURL.path
+            )
+        }
+    }
+
+    /// Adds the single stable `cordis:include` pointer to the DSH profile
+    /// patch. The include file itself is rewritten on every registration, so
+    /// this YAML is only touched once and unrelated patches are preserved.
+    private func ensureDeepSeekHarnessIncludeRow(
+        configurationURL: URL
+    ) throws {
+        let patchURL = configurationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                MCPDeepSeekHarnessConfiguration.profilePatchFileName
+            )
+        let state = try configurationFileState(at: patchURL)
+        let text: String
+        if let data = state.data {
+            guard let decoded = String(data: data, encoding: .utf8) else {
+                throw MCPClientRegistrationError
+                    .unsupportedDeepSeekHarnessProfile(path: patchURL.path)
+            }
+            text = decoded
+        } else {
+            text = ""
+        }
+
+        switch MCPDeepSeekHarnessConfiguration.includeRowState(
+            in: text,
+            expectedPath: configurationURL.path
+        ) {
+        case .canonical:
+            return
+        case .conflicting(let reason):
+            throw MCPClientRegistrationError
+                .deepSeekHarnessConfigurationConflict(
+                    path: patchURL.path,
+                    reason: reason
+                )
+        case .missing:
+            let updated = try MCPDeepSeekHarnessConfiguration
+                .appendingIncludeRow(
+                    to: text,
+                    configurationPath: configurationURL.path,
+                    patchPath: patchURL.path
+                )
+            try write(
+                Data(updated.utf8),
+                to: patchURL,
+                expectedSnapshot: state.snapshot
+            )
         }
     }
 
@@ -1374,6 +2123,14 @@ nonisolated struct MCPClientRegistrar {
         try register(.antigravity, commandPath: commandPath)
     }
 
+    /// Registers the jts-terminal stdio MCP server into the canonical config
+    /// shared by Gemini Desktop and Antigravity 2.0
+    /// (`~/.gemini/config/mcp_config.json`), preserving unrelated entries such
+    /// as `colab-mcp`.
+    func registerGeminiDesktop(commandPath: String) throws -> MCPClientRegistrationResult {
+        try register(.geminiDesktop, commandPath: commandPath)
+    }
+
     /// Registers the jts-terminal MCP server into Cursor's user-scope global
     /// config (`~/.cursor/mcp.json`). Registration merges the verified JSON
     /// bytes and only replaces the `mcpServers.jts-terminal` entry.
@@ -1397,8 +2154,23 @@ nonisolated struct MCPClientRegistrar {
             mcpServers = servers
         }
         // Keep keys the user added to this entry (env, disabled, timeouts);
-        // registration owns only how the server is launched.
+        // registration owns only how the server is launched. Strip legacy HTTP
+        // fields so migrating from an older HTTP entry never leaves a stray URL
+        // or Bearer authorization header alongside the stdio command.
         var server = mcpServers[Self.serverName] as? [String: Any] ?? [:]
+        server.removeValue(forKey: "url")
+        server.removeValue(forKey: "serverUrl")
+        server.removeValue(forKey: "httpUrl")
+        if var headers = server["headers"] as? [String: Any] {
+            for key in Array(headers.keys) where key.lowercased() == "authorization" {
+                headers.removeValue(forKey: key)
+            }
+            if headers.isEmpty {
+                server.removeValue(forKey: "headers")
+            } else {
+                server["headers"] = headers
+            }
+        }
         server["command"] = preview.commandPath
         server["args"] = preview.arguments
         if Self.jsonEntryRequiresType(preview.client) {
@@ -1594,13 +2366,16 @@ nonisolated struct MCPClientRegistrar {
         let argsMatch = server["args"] as? [String] == expectedArguments
         let configuredType = server["type"] as? String
         let typeMatches = !requiresType || configuredType == nil || configuredType == "stdio"
+        let hasLegacyHTTPFields = server["url"] != nil
+            || server["serverUrl"] != nil
+            || server["httpUrl"] != nil
+            || Self.hasAuthorizationHeader(in: server)
+        let isRegistered = commandMatches && argsMatch && typeMatches && !hasLegacyHTTPFields
         return MCPClientRegistrationStatus(
             client: client,
             configPath: path,
-            state: commandMatches && argsMatch && typeMatches ? .registered : .needsUpdate,
-            verification: commandMatches && argsMatch && typeMatches
-                ? .configuration
-                : nil
+            state: isRegistered ? .registered : .needsUpdate,
+            verification: isRegistered ? .configuration : nil
         )
     }
 
@@ -2020,7 +2795,11 @@ nonisolated struct MCPClientRegistrar {
             fileManager.isExecutableFile(atPath: configuredCommand)
     }
 
-    private func focusedEntryText(for client: MCPClientKind, commandPath: String, arguments: [String]) -> String {
+    private func focusedEntryText(
+        for client: MCPClientKind,
+        commandPath: String,
+        arguments: [String]
+    ) -> String {
         switch client {
         case .codexDesktop, .codexCLI, .grokCLI:
             return """
@@ -2028,7 +2807,7 @@ nonisolated struct MCPClientRegistrar {
             command = \(Self.tomlStringLiteral(commandPath))
             args = [\(arguments.map(Self.tomlStringLiteral).joined(separator: ", "))]
             """
-        case .antigravity, .claudeDesktop, .claudeCLI, .cursor:
+        case .antigravity, .claudeDesktop, .claudeCLI, .cursor, .geminiDesktop:
             var server: [String: Any] = [
                 "command": commandPath,
                 "args": arguments,
@@ -2037,6 +2816,13 @@ nonisolated struct MCPClientRegistrar {
                 server["type"] = "stdio"
             }
             let data = (try? JSONSerialization.data(withJSONObject: server, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+            return String(decoding: data, as: UTF8.self)
+        case .deepSeekHarness:
+            let entry = MCPDeepSeekHarnessConfiguration.serverEntry(
+                commandPath: commandPath,
+                arguments: arguments
+            )
+            let data = (try? JSONSerialization.data(withJSONObject: entry, options: [.prettyPrinted, .sortedKeys])) ?? Data()
             return String(decoding: data, as: UTF8.self)
         }
     }
@@ -2056,20 +2842,72 @@ nonisolated struct MCPClientRegistrar {
                 return nil
             }
             return (["[mcp_servers.\(Self.serverName)]"] + section).joined(separator: "\n")
-        case .antigravity, .claudeDesktop, .claudeCLI, .cursor:
+        case .antigravity, .claudeDesktop, .claudeCLI, .cursor, .geminiDesktop:
             let root = try readJSONObject(data: data, path: path)
             guard let servers = root["mcpServers"] as? [String: Any],
                   let server = servers[Self.serverName] else { return nil }
-            let data = try JSONSerialization.data(withJSONObject: server, options: [.prettyPrinted, .sortedKeys])
+            let sanitizedServer: Any
+            if let dictionary = server as? [String: Any] {
+                sanitizedServer = Self.redactingSensitiveHeaders(in: dictionary)
+            } else {
+                sanitizedServer = server
+            }
+            let data = try JSONSerialization.data(
+                withJSONObject: sanitizedServer,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
             return String(decoding: data, as: UTF8.self)
+        case .deepSeekHarness:
+            let object: Any
+            do {
+                object = try JSONSerialization.jsonObject(with: data)
+            } catch {
+                throw MCPClientRegistrationError.invalidJSON(path: path)
+            }
+            guard let entries = object as? [[String: Any]],
+                  let entry = entries.first(where: {
+                      $0["id"] as? String
+                          == MCPDeepSeekHarnessConfiguration.serverEntryID
+                  }) else {
+                return nil
+            }
+            let entryData = try JSONSerialization.data(
+                withJSONObject: entry,
+                options: [.prettyPrinted, .sortedKeys]
+            )
+            return String(decoding: entryData, as: UTF8.self)
         }
+    }
+
+    private static func hasAuthorizationHeader(in server: [String: Any]) -> Bool {
+        guard let headers = server["headers"] as? [String: Any] else {
+            return false
+        }
+        return headers.keys.contains { $0.lowercased() == "authorization" }
+    }
+
+    private static func redactingSensitiveHeaders(in server: [String: Any]) -> [String: Any] {
+        guard var headers = server["headers"] as? [String: Any] else {
+            return server
+        }
+        var copy = server
+        for (key, value) in headers where key.lowercased() == "authorization" {
+            if let headerValue = value as? String,
+               headerValue.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("bearer ") {
+                headers[key] = "Bearer ••••"
+            } else {
+                headers[key] = "••••"
+            }
+        }
+        copy["headers"] = headers
+        return copy
     }
 
     private static func jsonEntryRequiresType(_ client: MCPClientKind) -> Bool {
         switch client {
         case .claudeDesktop, .claudeCLI, .cursor:
             return true
-        case .antigravity, .codexDesktop, .codexCLI, .grokCLI:
+        case .antigravity, .codexDesktop, .codexCLI, .grokCLI, .geminiDesktop, .deepSeekHarness:
             return false
         }
     }

@@ -102,6 +102,7 @@ enum WindowsCompanionSetupContentPolicy {
 struct WindowsCompanionSetupView: View {
     @Environment(\.appLanguage) private var language
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     let session: RemoteSession
     let companionState: WindowsCompanionState?
@@ -112,6 +113,8 @@ struct WindowsCompanionSetupView: View {
     @State private var isUnpairing = false
     @State private var didUnpair = false
     @State private var unpairErrorMessage: String?
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
     private var targetContent: WindowsCompanionSetupTargetContent {
         WindowsCompanionSetupContentPolicy.targetContent(
@@ -126,120 +129,172 @@ struct WindowsCompanionSetupView: View {
         WindowsCompanionSetupContentPolicy.localizedCopy(language: language)
     }
 
-    private var bundledInstallerURL: URL? {
+    static var hasBundledInstaller: Bool {
+        bundledInstallerURL(in: .main) != nil
+    }
+
+    static func bundledInstallerURL(in bundle: Bundle = .main) -> URL? {
         ["msix", "exe"].lazy.compactMap {
-            Bundle.main.url(forResource: "JTS-Windows-Companion-Setup", withExtension: $0)
+            bundle.url(forResource: "JTS-Windows-Companion-Setup", withExtension: $0)
         }.first
+    }
+
+    private var bundledInstallerURL: URL? {
+        Self.bundledInstallerURL()
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(language.localized("Windows Companion Setup", "Windows Companion 设置"))
-                        .font(.title3.weight(.semibold))
-                    Text(targetContent.profileName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Label(targetContent.connectionKey, systemImage: "server.rack")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(targetContent.connectionKey)
-                        .accessibilityLabel(targetContent.accessibilityLabel)
-                        .accessibilityValue(targetContent.connectionKey)
-                        .accessibilityIdentifier("rdp-companion-setup-target")
-                    Label(
-                        "\(targetContent.targetIDLabel): \(targetContent.shortTargetID)",
-                        systemImage: "number"
-                    )
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .help(targetContent.targetID.uuidString.lowercased())
-                    .accessibilityLabel(targetContent.targetIDAccessibilityLabel)
-                    .accessibilityValue(targetContent.targetID.uuidString.lowercased())
-                    .accessibilityIdentifier("rdp-companion-setup-target-id")
-                }
-                Spacer()
+            ObsidianWindowHeader(
+                title: language.localized("Windows Companion Setup", "Windows Companion 设置"),
+                systemImage: "shield.lefthalf.filled.badge.checkmark",
+                subtitle: targetContent.profileName
+            ) {
                 Button(language.localized("Done", "完成")) { dismiss() }
+                    .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
                     .keyboardShortcut(.defaultAction)
             }
-            .padding(16)
 
-            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ObsidianCard(padding: 14) {
+                        HStack(spacing: 12) {
+                            ObsidianInsetWell(paddingHorizontal: 10, paddingVertical: 8) {
+                                Label(targetContent.connectionKey, systemImage: "server.rack")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(palette.primaryText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(targetContent.connectionKey)
+                                    .accessibilityLabel(targetContent.accessibilityLabel)
+                                    .accessibilityValue(targetContent.connectionKey)
+                                    .accessibilityIdentifier("rdp-companion-setup-target")
+                            }
+                            ObsidianInsetWell(paddingHorizontal: 10, paddingVertical: 8) {
+                                Label(
+                                    "\(targetContent.targetIDLabel): \(targetContent.shortTargetID)",
+                                    systemImage: "number"
+                                )
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                                .help(targetContent.targetID.uuidString.lowercased())
+                                .accessibilityLabel(targetContent.targetIDAccessibilityLabel)
+                                .accessibilityValue(targetContent.targetID.uuidString.lowercased())
+                                .accessibilityIdentifier("rdp-companion-setup-target-id")
+                            }
+                        }
+                    }
 
-            List {
-                Section(language.localized("1. Verify the Windows host", "1. 核验 Windows 主机")) {
-                    SetupRow(
-                        symbol: "desktopcomputer",
-                        title: localizedCopy.hostRequirementTitle,
-                        detail: language.localized(
-                            "Remote Desktop must be enabled and the account must be allowed to sign in. Windows Home cannot act as the RDP host.",
-                            "必须启用远程桌面，并允许该账号登录。Windows Home 不能作为 RDP 主机。"
-                        )
-                    )
-                    SetupRow(
-                        symbol: "network",
-                        title: language.localized("Same-LAN direct RDP", "同一局域网直连 RDP"),
-                        detail: localizedCopy.directRDPDetail
-                    )
-                }
-
-                Section(language.localized("2. Install the bundled Companion", "2. 安装内置 Companion")) {
-                    SetupRow(
-                        symbol: "arrow.right.circle.fill",
-                        title: language.localized(
-                            "Install through this RDP session",
-                            "通过当前 RDP 会话安装"
-                        ),
-                        detail: language.localized(
-                            "Close this panel and click the Companion status in the RDP toolbar. When Companion is missing, JTS Terminal offers one-click installation for the signed-in Windows user; you never need to choose an installer file or folder.",
-                            "关闭此面板并点击 RDP 工具栏中的 Companion 状态。未检测到 Companion 时，JTS Terminal 会为当前登录的 Windows 用户提供一键安装，无需自行选择安装器文件或路径。"
-                        )
-                    )
-
-                    if let bundledInstallerURL {
-                        SetupRow(
-                            symbol: "checkmark.seal.fill",
-                            title: language.localized("Bundled installer is included", "已包含内置安装器"),
-                            detail: bundledInstallerURL.lastPathComponent
-                        )
-                    } else {
-                        SetupRow(
-                            symbol: "exclamationmark.triangle.fill",
-                            title: language.localized("Release installer is not bundled", "当前未内置发布版安装器"),
-                            detail: language.localized(
-                                "This build does not include the required x64 installer and SHA-256 manifest. JTS Terminal only transfers its bundled release installer after verifying its size and hash; it does not select an arbitrary Windows executable.",
-                                "此构建未包含所需的 x64 安装器及 SHA-256 清单。JTS Terminal 只会在核验大小和哈希后传输内置发布安装器，不会选择任意 Windows 可执行文件。"
+                    ObsidianCard(padding: 16) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ObsidianSectionHeader(title: language.localized("1. Verify the Windows Host", "1. 核验 Windows 主机"))
+                            SetupRow(
+                                symbol: "desktopcomputer",
+                                title: localizedCopy.hostRequirementTitle,
+                                detail: language.localized(
+                                    "Remote Desktop must be enabled and the account must be allowed to sign in. Windows Home cannot act as the RDP host.",
+                                    "必须启用远程桌面，并允许该账号登录。Windows Home 不能作为 RDP 主机。"
+                                )
                             )
-                        )
+                            Rectangle().fill(palette.hairline).frame(height: 1)
+                            SetupRow(
+                                symbol: "network",
+                                title: language.localized("Same-LAN Direct RDP", "同一局域网直连 RDP"),
+                                detail: localizedCopy.directRDPDetail
+                            )
+                        }
                     }
-                    Text(localizedCopy.currentUserInstallationDetail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
 
-                Section(language.localized("3. Connect and pair", "3. 连接并配对")) {
-                    SetupRow(
-                        symbol: companionSymbol,
-                        title: companionTitle,
-                        detail: localizedCopy.connectAndPairDetail
-                    )
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(WindowsCompanionDVC.channelName, forType: .string)
-                    } label: {
-                        Label(language.localized("Copy DVC Name", "复制 DVC 名称"), systemImage: "doc.on.doc")
+                    ObsidianCard(padding: 16) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ObsidianSectionHeader(title: language.localized("2. Install Windows Companion", "2. 安装 Windows Companion"))
+                            SetupRow(
+                                symbol: "arrow.down.circle.fill",
+                                title: language.localized(
+                                    "Download Windows Companion from GitHub Releases",
+                                    "从 GitHub Releases 下载 Windows Companion"
+                                ),
+                                detail: language.localized(
+                                    "Download JTS-Windows-Companion-Setup.exe directly on your Windows PC from GitHub Releases, run it for your signed-in Windows user, then return here to confirm the pairing fingerprint.",
+                                    "请在目标 Windows 电脑上从 GitHub Releases 下载 JTS-Windows-Companion-Setup.exe 并为当前登录用户运行安装，然后返回此处核对配对指纹。"
+                                )
+                            )
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    AppStoreReviewLinks.open(.companionReleases)
+                                } label: {
+                                    Label(
+                                        language.localized("Open GitHub Releases", "打开 GitHub Releases"),
+                                        systemImage: "safari"
+                                    )
+                                }
+                                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+                                .accessibilityIdentifier("rdp-companion-github-releases-button")
+
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(
+                                        AppStoreReviewLinks.companionReleases.rawValue,
+                                        forType: .string
+                                    )
+                                } label: {
+                                    Label(
+                                        language.localized("Copy Download Link", "复制下载链接"),
+                                        systemImage: "doc.on.doc"
+                                    )
+                                }
+                                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                            }
+
+                            if let bundledInstallerURL {
+                                Rectangle().fill(palette.hairline).frame(height: 1)
+                                SetupRow(
+                                    symbol: "checkmark.seal.fill",
+                                    title: language.localized("Optional bundled installer is also available", "当前构建也包含可选内置安装器"),
+                                    detail: language.localized(
+                                        "\(bundledInstallerURL.lastPathComponent) — close this panel and click the Companion status in the RDP toolbar to transfer it over this session.",
+                                        "\(bundledInstallerURL.lastPathComponent) — 关闭此面板并点击 RDP 工具栏中的 Companion 状态，可通过当前会话传输安装。"
+                                    )
+                                )
+                            }
+
+                            Text(localizedCopy.currentUserInstallationDetail)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.mutedText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    ObsidianCard(padding: 16) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ObsidianSectionHeader(title: language.localized("3. Connect and Pair", "3. 连接并配对"))
+                            SetupRow(
+                                symbol: companionSymbol,
+                                title: companionTitle,
+                                detail: localizedCopy.connectAndPairDetail
+                            )
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(WindowsCompanionDVC.channelName, forType: .string)
+                            } label: {
+                                Label(language.localized("Copy DVC Name", "复制 DVC 名称"), systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                        }
+                    }
+
+                    ObsidianCard(padding: 16) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ObsidianSectionHeader(title: language.localized("4. Pairing Identity", "4. 配对身份"))
+                            pairingIdentityContent
+                        }
                     }
                 }
-
-                Section(language.localized("4. Pairing identity", "4. 配对身份")) {
-                    pairingIdentityContent
-                }
+                .padding(18)
             }
-            .listStyle(.inset)
         }
+        .background(palette.windowBackground)
         .frame(minWidth: 680, idealWidth: 760, minHeight: 520, idealHeight: 620)
         .confirmationDialog(
             language.localized("Unpair Windows Companion?", "要取消配对 Windows Companion 吗？"),

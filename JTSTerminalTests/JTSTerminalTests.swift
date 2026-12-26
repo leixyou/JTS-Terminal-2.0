@@ -182,6 +182,49 @@ nonisolated private final class LockedNotificationCounter: @unchecked Sendable {
     }
 }
 
+nonisolated private final class MCPRemoteInvocationCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var commandStorage: String?
+    private var standardInputStorage: String?
+
+    var command: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return commandStorage
+    }
+
+    var standardInput: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return standardInputStorage
+    }
+
+    func record(command: String, standardInput: String?) {
+        lock.lock()
+        commandStorage = command
+        standardInputStorage = standardInput
+        lock.unlock()
+    }
+}
+
+private func mcpToolCallLine(
+    id: Int,
+    name: String,
+    arguments: [String: Any]
+) throws -> String {
+    let request: [String: Any] = [
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": [
+            "name": name,
+            "arguments": arguments,
+        ],
+    ]
+    let data = try JSONSerialization.data(withJSONObject: request)
+    return String(decoding: data, as: UTF8.self)
+}
+
 @MainActor
 private func approveRemoteGrant(
     in store: RemoteClientGrantStore,
@@ -283,7 +326,7 @@ private let legacy12MCPToolDefinitionsJSON = #"""
       "type": "object",
       "properties": {
         "server": {"type": "string", "description": "MCP server alias"},
-        "localPath": {"type": "string", "description": "Local source file or directory path. ~/Downloads, ~/Pictures, ~/Music and ~/Movies are available by default; other folders may require access in JTS Terminal."},
+        "localPath": {"type": "string", "description": "Local source file or directory path. ~/Downloads is available by default; other folders may require access in JTS Terminal."},
         "remotePath": {"type": "string", "description": "Remote destination path"},
         "recursive": {"type": "boolean", "description": "Set true to upload a directory recursively"},
         "resume": {"type": "boolean", "description": "Resume a partial single-file upload when supported"}
@@ -299,7 +342,7 @@ private let legacy12MCPToolDefinitionsJSON = #"""
       "properties": {
         "server": {"type": "string", "description": "MCP server alias"},
         "remotePath": {"type": "string", "description": "Remote source file or directory path"},
-        "localPath": {"type": "string", "description": "Local destination path. Use ~/Downloads for a destination available by default; ~/Pictures, ~/Music and ~/Movies are also supported without a folder grant."},
+        "localPath": {"type": "string", "description": "Local destination path. Use ~/Downloads for a destination available by default; other folders may require access in JTS Terminal."},
         "recursive": {"type": "boolean", "description": "Set true to download a directory recursively"},
         "resume": {"type": "boolean", "description": "Resume a partial single-file download when supported"},
         "createParents": {"type": "boolean", "description": "Create missing local parent directories before downloading"},
@@ -379,7 +422,7 @@ private let legacy12MCPToolDefinitionsJSON = #"""
   },
   {
     "name": "jts_terminal_exec",
-    "description": "Run a queued shell command inside an authorized open JTS Terminal session, preserving that terminal's current shell identity.",
+    "description": "Run a queued shell command inside an authorized open JTS Terminal session, preserving that terminal's current shell identity. The result includes a requestId; the pane transcript labels each request block with its short displayId.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -393,7 +436,7 @@ private let legacy12MCPToolDefinitionsJSON = #"""
   },
   {
     "name": "jts_terminal_read",
-    "description": "Read recent transcript text from an authorized open JTS Terminal session without sending input.",
+    "description": "Read recent transcript text from an authorized open JTS Terminal session without sending input. MCP request blocks include their short displayId.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -483,6 +526,10 @@ struct JTSTerminalTests {
 
     @MainActor
     @Test func mcpAuditPolicyUsesCategoriesAndPurgesAfterThirtyDays() throws {
+        #expect(
+            MCPAuditRecordPolicy.actionCategory(for: "jts_sudo_exec")
+                == "elevation"
+        )
         let container = try ModelContainerFactory.makeContainer(isStoredInMemoryOnly: true)
         let context = ModelContext(container)
         let now = Date(timeIntervalSince1970: 1_784_096_400)
@@ -582,17 +629,18 @@ struct JTSTerminalTests {
         let arguments = SSHCommandBuilder.sshArguments(for: session, remoteCommand: "uptime")
         let terminalCommand = SSHCommandBuilder.terminalSSHCommand(for: session)
 
+        let accountHome = MCPClientHostEnvironment.accountHomeDirectory().path
         #expect(arguments.contains("-p"))
         #expect(arguments.contains("2222"))
         #expect(arguments.contains("-i"))
-        #expect(arguments.contains("\(NSHomeDirectory())/.ssh/id_ed25519"))
+        #expect(arguments.contains("\(accountHome)/.ssh/id_ed25519"))
         #expect(arguments.contains("-J"))
         #expect(arguments.contains("bastion.example.com"))
         #expect(arguments.contains("deploy@example.com"))
         #expect(arguments.last == "uptime")
         #expect(!arguments.contains("RequestTTY=force"))
         expectManagedHostKeyOptions(in: arguments)
-        #expect(terminalCommand.contains("'-i' '\(NSHomeDirectory())/.ssh/id_ed25519'"))
+        #expect(terminalCommand.contains("'-i' '\(accountHome)/.ssh/id_ed25519'"))
         #expect(terminalCommand.contains("'-J' 'bastion.example.com'"))
         #expect(terminalCommand.contains("UserKnownHostsFile="))
     }
@@ -1506,6 +1554,9 @@ struct JTSTerminalTests {
         #expect(result["protocolVersion"] as? String == "2025-11-25")
         #expect(capabilities["tools"] != nil)
         #expect(capabilities["resources"] != nil)
+        let instructions = try #require(result["instructions"] as? String)
+        #expect(instructions.contains("jts_list_servers"))
+        #expect(instructions.contains("jts_exec"))
     }
 
     @MainActor
@@ -1566,11 +1617,15 @@ struct JTSTerminalTests {
         let windowsNames = Set(WindowsMCPToolName.allCases.map(\.rawValue))
         let actualNames = Set(tools.compactMap { $0["name"] as? String })
         let deviceNames = Set(CompanionDeviceMCPTool.allCases.map(\.rawValue))
+        let sudoName = MCPStdioServer.sudoExecToolName
         #expect(WindowsMCPToolName.allCases.count == 11)
         #expect(windowsNames.contains("jts_companion_pairing"))
         #expect(deviceNames == ["jts_device_status", "jts_device_exec", "jts_device_task", "jts_device_files"])
-        #expect(tools.count == 30)
-        #expect(actualNames == legacyNames.union(windowsNames).union(deviceNames))
+        #expect(tools.count == 31)
+        #expect(actualNames == legacyNames.union(windowsNames).union(deviceNames).union([sudoName]))
+        let sudoTool = try #require(tools.first { $0["name"] as? String == sudoName })
+        let sudoSchema = try #require(sudoTool["inputSchema"] as? [String: Any])
+        #expect(sudoSchema["required"] as? [String] == ["server", "command"])
         #else
         #expect(tools.count == 15)
         #endif
@@ -1589,6 +1644,8 @@ struct JTSTerminalTests {
             let name = try #require(tool["name"] as? String)
             let annotations = try #require(tool["annotations"] as? [String: Any], "\(name) has no annotations")
             if annotations["readOnlyHint"] as? Bool == true {
+                #expect(annotations["destructiveHint"] as? Bool == false, "\(name) must explicitly declare destructiveHint=false")
+                #expect(annotations["idempotentHint"] as? Bool == true, "\(name)")
                 readOnlyTools.insert(name)
             } else {
                 #expect(annotations["readOnlyHint"] as? Bool == false, "\(name)")
@@ -1611,6 +1668,298 @@ struct JTSTerminalTests {
         #expect(MCPToolAnnotations.kind(forTool: "jts_mkdir") == .additive(idempotent: true))
         #expect(MCPToolAnnotations.kind(forTool: "jts_not_a_tool") == nil)
     }
+
+    #if ENABLE_RDP_2
+    @MainActor
+    @Test func mcpSudoExecRequiresExplicitProfileToggle() async throws {
+        let container = try ModelContainerFactory.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let session = RemoteSession(
+            name: "Sudo Disabled",
+            host: "sudo-disabled.example.com",
+            username: "deploy"
+        )
+        session.mcpEnabled = true
+        session.mcpAlias = "sudo-disabled"
+        context.insert(session)
+        try context.save()
+
+        let runnerInvocations = LockedNotificationCounter()
+        let passwordReads = LockedNotificationCounter()
+        let server = MCPStdioServer(
+            modelContext: context,
+            remoteRunner: MCPRemoteCommandRunner { _, _, _, _ in
+                runnerInvocations.increment()
+                return CommandResult(
+                    command: "unexpected",
+                    exitCode: 0,
+                    standardOutput: "",
+                    standardError: ""
+                )
+            },
+            remoteGrantStore: RemoteClientGrantStore(
+                storageURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("jts-sudo-disabled-\(UUID().uuidString)/grants.json")
+            ),
+            clientRegistration: testMCPRegistration(),
+            sudoPasswordReader: { _ in
+                passwordReads.increment()
+                return "s3cret"
+            }
+        )
+
+        let response = try #require(await server.handleLine(
+            try mcpToolCallLine(
+                id: 2,
+                name: MCPStdioServer.sudoExecToolName,
+                arguments: ["server": "sudo-disabled", "command": "id -un"]
+            )
+        ))
+        let error = try #require(
+            try decodedJSONObject(response)["error"] as? [String: Any]
+        )
+        let message = try #require(error["message"] as? String)
+        #expect(message.contains("Allow AI sudo commands"))
+        #expect(runnerInvocations.value == 0)
+        #expect(passwordReads.value == 0)
+    }
+
+    @MainActor
+    @Test func mcpSudoExecRequiresSavedSSHPassword() async throws {
+        let container = try ModelContainerFactory.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let session = RemoteSession(
+            name: "Sudo No Password",
+            host: "sudo-no-password.example.com",
+            username: "deploy"
+        )
+        session.mcpEnabled = true
+        session.mcpAllowSudo = true
+        session.mcpAlias = "sudo-no-password"
+        context.insert(session)
+        try context.save()
+
+        let runnerInvocations = LockedNotificationCounter()
+        let server = MCPStdioServer(
+            modelContext: context,
+            remoteRunner: MCPRemoteCommandRunner { _, _, _, _ in
+                runnerInvocations.increment()
+                return CommandResult(
+                    command: "unexpected",
+                    exitCode: 0,
+                    standardOutput: "",
+                    standardError: ""
+                )
+            },
+            remoteGrantStore: RemoteClientGrantStore(
+                storageURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("jts-sudo-no-password-\(UUID().uuidString)/grants.json")
+            ),
+            clientRegistration: testMCPRegistration(),
+            sudoPasswordReader: { _ in nil }
+        )
+
+        let response = try #require(await server.handleLine(
+            try mcpToolCallLine(
+                id: 2,
+                name: MCPStdioServer.sudoExecToolName,
+                arguments: ["server": "sudo-no-password", "command": "id -un"]
+            )
+        ))
+        let error = try #require(
+            try decodedJSONObject(response)["error"] as? [String: Any]
+        )
+        let message = try #require(error["message"] as? String)
+        #expect(message.contains("No saved SSH or sudo password"))
+        #expect(runnerInvocations.value == 0)
+    }
+
+    @MainActor
+    @Test func mcpSudoExecPassesSavedPasswordOnlyOnStandardInput() async throws {
+        let container = try ModelContainerFactory.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let session = RemoteSession(
+            name: "Sudo Enabled",
+            host: "sudo-enabled.example.com",
+            username: "deploy"
+        )
+        session.mcpEnabled = true
+        session.mcpAllowSudo = true
+        session.mcpAlias = "sudo-enabled"
+        context.insert(session)
+        try context.save()
+
+        let grantRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jts-sudo-grants-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: grantRoot) }
+        let grantStore = RemoteClientGrantStore(
+            storageURL: grantRoot.appendingPathComponent("grants.json")
+        )
+        let capture = MCPRemoteInvocationCapture()
+        let server = MCPStdioServer(
+            modelContext: context,
+            remoteRunner: MCPRemoteCommandRunner { _, remoteCommand, standardInput, _ in
+                capture.record(
+                    command: remoteCommand,
+                    standardInput: standardInput
+                )
+                return CommandResult(
+                    command: remoteCommand,
+                    exitCode: 0,
+                    standardOutput: "root-ok\n",
+                    standardError: ""
+                )
+            },
+            remoteGrantStore: grantStore,
+            clientRegistration: testMCPRegistration(),
+            sudoPasswordReader: { _ in "s3cret" }
+        )
+
+        let response = try #require(await server.handleLine(
+            try mcpToolCallLine(
+                id: 2,
+                name: MCPStdioServer.sudoExecToolName,
+                arguments: ["server": "sudo-enabled", "command": "id -un"]
+            )
+        ))
+        let payloadText = try toolTextPayload(from: response)
+        let payload = try decodedJSONObject(payloadText)
+        #expect(payload["exitCode"] as? Int == 0)
+        #expect(payload["stdout"] as? String == "root-ok\n")
+        #expect(payload["elevated"] as? Bool == true)
+        #expect(!payloadText.contains("s3cret"))
+
+        let command = try #require(capture.command)
+        #expect(command.contains("/usr/bin/sudo -S -p ''"))
+        #expect(command.contains("exec 0</dev/null"))
+        #expect(!command.contains("s3cret"))
+        #expect(capture.standardInput == "s3cret\n")
+
+        let grant = try #require(
+            grantStore.activeGrants(targetID: session.targetID).first
+        )
+        #expect(grant.capabilities.contains(.elevation))
+
+        let listResponse = try #require(await server.handleLine(
+            try mcpToolCallLine(
+                id: 3,
+                name: "jts_list_servers",
+                arguments: [:]
+            )
+        ))
+        let listPayload = try toolTextPayload(from: listResponse)
+        let servers = try #require(
+            try JSONSerialization.jsonObject(with: Data(listPayload.utf8))
+                as? [[String: Any]]
+        )
+        let listed = try #require(servers.first {
+            $0["alias"] as? String == "sudo-enabled"
+        })
+        #expect((listed["capabilities"] as? [String])?.contains("sudo") == true)
+        #expect(listed["sudoAllowed"] as? Bool == true)
+    }
+
+    @MainActor
+    @Test func mcpSudoExecRejectsLocalShellProfiles() async throws {
+        let container = try ModelContainerFactory.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let session = RemoteSession(
+            name: "Local Sudo",
+            connectionType: .localShell
+        )
+        session.mcpEnabled = true
+        session.mcpAlias = "local-sudo"
+        context.insert(session)
+        try context.save()
+
+        let server = MCPStdioServer(
+            modelContext: context,
+            remoteGrantStore: RemoteClientGrantStore(
+                storageURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("jts-sudo-local-\(UUID().uuidString)/grants.json")
+            ),
+            clientRegistration: testMCPRegistration(),
+            sudoPasswordReader: { _ in "s3cret" }
+        )
+
+        let response = try #require(await server.handleLine(
+            try mcpToolCallLine(
+                id: 2,
+                name: MCPStdioServer.sudoExecToolName,
+                arguments: ["server": "local-sudo", "command": "id -un"]
+            )
+        ))
+        let error = try #require(
+            try decodedJSONObject(response)["error"] as? [String: Any]
+        )
+        let message = try #require(error["message"] as? String)
+        #expect(
+            message.contains("only for SSH")
+                || message.contains("is not an SSH profile")
+        )
+    }
+
+    @Test func aiSudoCapabilityRequiresEnabledSSHProfile() {
+        let session = RemoteSession(
+            name: "Sudo Capability",
+            host: "capability.example.com",
+            username: "deploy"
+        )
+        #expect(
+            !session.remoteTargetDescriptor.configuredCapabilities.contains(.elevation)
+        )
+        #expect(
+            !session.mcpPermissionPolicy.maximumCapabilities.contains(.elevation)
+        )
+
+        session.mcpEnabled = true
+        session.mcpAllowSudo = true
+        #expect(session.mcpAllowSudo)
+        #expect(
+            session.remoteTargetDescriptor.configuredCapabilities.contains(.elevation)
+        )
+        #expect(
+            session.mcpPermissionPolicy.maximumCapabilities.contains(.elevation)
+        )
+
+        session.mcpEnabled = false
+        #expect(!session.mcpAllowSudo)
+        #expect(
+            !session.remoteTargetDescriptor.configuredCapabilities.contains(.elevation)
+        )
+    }
+
+    @Test func sudoCredentialStorePrefersSeparatePassword() {
+        #expect(
+            SudoCredentialStore.account(sshAccount: "deploy@host:22")
+                == "sudo:deploy@host:22"
+        )
+        #expect(
+            SudoCredentialStore.preferredPassword(
+                separate: "sudo-pass",
+                ssh: "ssh-pass"
+            ) == "sudo-pass"
+        )
+        #expect(
+            SudoCredentialStore.preferredPassword(
+                separate: "",
+                ssh: "ssh-pass"
+            ) == "ssh-pass"
+        )
+        #expect(
+            SudoCredentialStore.preferredPassword(
+                separate: nil,
+                ssh: "ssh-pass"
+            ) == "ssh-pass"
+        )
+        #expect(
+            SudoCredentialStore.preferredPassword(
+                separate: nil,
+                ssh: nil
+            ) == nil
+        )
+    }
+    #endif
 
     #if ENABLE_RDP_2
     @Test func legacyMCPAuthorizationContractIsCompleteAndTableDriven() {
@@ -2066,10 +2415,10 @@ struct JTSTerminalTests {
         #expect(payload["remotePath"] as? String == "/srv/upload.txt")
         #expect(payload["localPath"] as? String == localURL.path)
         #expect(payload["status"] as? String == "succeeded")
-        #expect((payload["stdout"] as? String)?.contains("resume=true") == true)
+        #expect((payload["stdout"] as? String)?.contains("resume=false") == true)
         #expect(task.direction == .upload)
         #expect(task.status == .succeeded)
-        #expect(task.resumeSupported)
+        #expect(!task.resumeSupported)
         #expect(task.expectedByteCount == 3)
     }
 
@@ -3887,7 +4236,7 @@ struct JTSTerminalTests {
         )
         #expect(
             registrar.defaultConfigURL(for: .antigravity).path
-                == "/Users/example/.gemini/antigravity/mcp_config.json"
+                == "/Users/example/.gemini/config/mcp_config.json"
         )
         #expect(
             registrar.defaultConfigURL(for: .grokCLI).path
@@ -3897,18 +4246,42 @@ struct JTSTerminalTests {
             registrar.defaultConfigURL(for: .cursor).path
                 == "/Users/example/.cursor/mcp.json"
         )
+        #expect(
+            registrar.defaultConfigURL(for: .geminiDesktop)
+                == registrar.defaultConfigURL(for: .antigravity)
+        )
+        #expect(
+            registrar.defaultConfigURL(for: .deepSeekHarness).path
+                == "/Users/example/.dsh/profiles/desktop/jts-terminal-mcp.json"
+        )
 
         let endpointURLs = MCPClientKind.registrationDisplayOrder.map {
             registrar.defaultConfigURL(for: $0)
         }
-        #expect(Set(endpointURLs.map(\.path)).count == 6)
+        #expect(Set(endpointURLs.map(\.path)).count == 7)
         #expect(MCPClientKind.codexDesktop.configurationEndpoint == .codex)
         #expect(MCPClientKind.codexCLI.configurationEndpoint == .codex)
         #expect(MCPClientKind.grokCLI.configurationEndpoint == .grok)
         #expect(MCPClientKind.cursor.configurationEndpoint == .cursor)
+        #expect(MCPClientKind.geminiDesktop.configurationEndpoint == .geminiDesktop)
+        #expect(MCPClientKind.antigravity.configurationEndpoint == .geminiDesktop)
+        #expect(
+            MCPClientKind.deepSeekHarness.configurationEndpoint
+                == .deepSeekHarness
+        )
         #expect(
             MCPClientKind.claudeDesktop.configurationEndpoint
                 != MCPClientKind.claudeCLI.configurationEndpoint
+        )
+        #expect(
+            registrar.canonicalConfigurationDirectoryURL(
+                for: .geminiDesktop
+            ).path == "/Users/example/.gemini/config"
+        )
+        #expect(
+            registrar.canonicalConfigurationDirectoryURL(
+                for: .deepSeekHarness
+            ).path == "/Users/example/.dsh/profiles/desktop"
         )
         #expect(
             registrar.canonicalConfigurationDirectoryURL(
@@ -3927,6 +4300,412 @@ struct JTSTerminalTests {
         )
     }
 
+    @Test func mcpDeepSeekHarnessRegistrationWritesCanonicalIncludeJSONAndPreservesUnrelatedSettings() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "jts-terminal-dsh-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let registrar = MCPClientRegistrar(homeDirectory: root)
+        try FileManager.default.createDirectory(
+            at: registrar.deepSeekHarnessProfileDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        let commandPath = try makeFakeJTSExecutable(
+            in: root.appendingPathComponent("Installed", isDirectory: true)
+        )
+
+        try """
+        - insert:
+            - id: unrelated-entry
+              name: cordis:include
+              config:
+                path: "/tmp/unrelated.json"
+                initial: []
+        """.write(
+            to: registrar.deepSeekHarnessPatchURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        try """
+        [
+          {
+            "id": "unrelated-server",
+            "name": "@deepseek-ai/dsh-mcp-client",
+            "config": {
+              "serverName": "unrelated",
+              "transport": "stdio",
+              "command": "/bin/echo",
+              "args": []
+            }
+          }
+        ]
+        """.write(
+            to: registrar.deepSeekHarnessConfigURL,
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let result = try registrar.register(
+            .deepSeekHarness,
+            commandPath: commandPath
+        )
+        #expect(result.client == .deepSeekHarness)
+        #expect(result.configPath == registrar.deepSeekHarnessConfigURL.path)
+
+        let configurationData = try Data(
+            contentsOf: registrar.deepSeekHarnessConfigURL
+        )
+        let entries = try #require(
+            try JSONSerialization.jsonObject(with: configurationData)
+                as? [[String: Any]]
+        )
+        #expect(entries.count == 2)
+        #expect(entries.contains { $0["id"] as? String == "unrelated-server" })
+        let entry = try #require(entries.first {
+            $0["id"] as? String
+                == MCPDeepSeekHarnessConfiguration.serverEntryID
+        })
+        #expect(
+            entry["name"] as? String
+                == MCPDeepSeekHarnessConfiguration.clientPackage
+        )
+        let configuration = try #require(entry["config"] as? [String: Any])
+        #expect(configuration["serverName"] as? String == "jts-terminal")
+        #expect(configuration["transport"] as? String == "stdio")
+        #expect(configuration["command"] as? String == commandPath)
+        #expect(
+            configuration["args"] as? [String]
+                == MCPClientRegistrar.arguments(
+                    registrationID: result.registrationID
+                )
+        )
+        #expect(
+            (configuration["toolCallTimeoutMs"] as? NSNumber)?.intValue
+                == 300_000
+        )
+        #expect(
+            configuration["failOnStartupError"] as? Bool == false
+        )
+
+        let patchText = try String(
+            contentsOf: registrar.deepSeekHarnessPatchURL,
+            encoding: .utf8
+        )
+        #expect(patchText.contains("id: unrelated-entry"))
+        #expect(patchText.contains("id: jts-terminal-mcp"))
+        #expect(patchText.contains("name: cordis:include"))
+        #expect(patchText.contains(registrar.deepSeekHarnessConfigURL.path))
+        #expect(
+            patchText.components(separatedBy: "id: jts-terminal-mcp\n").count
+                - 1 == 1
+        )
+
+        for url in [
+            registrar.deepSeekHarnessConfigURL,
+            registrar.deepSeekHarnessPatchURL,
+        ] {
+            let attributes = try FileManager.default.attributesOfItem(
+                atPath: url.path
+            )
+            #expect(
+                (attributes[.posixPermissions] as? NSNumber)?.intValue
+                    == 0o600
+            )
+        }
+
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .registered
+        )
+    }
+
+    @Test func mcpDeepSeekHarnessEmptyProfilePatchIsReplacedWithSingleIncludeRow() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "jts-terminal-dsh-empty-patch-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let registrar = MCPClientRegistrar(homeDirectory: root)
+        try FileManager.default.createDirectory(
+            at: registrar.deepSeekHarnessProfileDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        let commandPath = try makeFakeJTSExecutable(
+            in: root.appendingPathComponent("Installed", isDirectory: true)
+        )
+        try "[]\n".write(
+            to: registrar.deepSeekHarnessPatchURL,
+            atomically: true,
+            encoding: .utf8
+        )
+
+        _ = try registrar.register(.deepSeekHarness, commandPath: commandPath)
+        let patchText = try String(
+            contentsOf: registrar.deepSeekHarnessPatchURL,
+            encoding: .utf8
+        )
+        #expect(
+            !patchText
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .hasPrefix("[]")
+        )
+        #expect(patchText.contains("id: jts-terminal-mcp"))
+        #expect(
+            MCPDeepSeekHarnessConfiguration.includeRowState(
+                in: patchText,
+                expectedPath: registrar.deepSeekHarnessConfigURL.path
+            ) == .canonical
+        )
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .registered
+        )
+    }
+
+    @Test func mcpDeepSeekHarnessRegistrationIsIdempotentAndRepairsStaleArguments() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "jts-terminal-dsh-idempotent-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let registrar = MCPClientRegistrar(homeDirectory: root)
+        try FileManager.default.createDirectory(
+            at: registrar.deepSeekHarnessProfileDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        let commandPath = try makeFakeJTSExecutable(
+            in: root.appendingPathComponent("Installed", isDirectory: true)
+        )
+
+        let first = try registrar.register(
+            .deepSeekHarness,
+            commandPath: commandPath
+        )
+        let second = try registrar.register(
+            .deepSeekHarness,
+            commandPath: commandPath
+        )
+        #expect(first.registrationID == second.registrationID)
+
+        var patchText = try String(
+            contentsOf: registrar.deepSeekHarnessPatchURL,
+            encoding: .utf8
+        )
+        #expect(
+            patchText.components(separatedBy: "id: jts-terminal-mcp\n").count
+                - 1 == 1
+        )
+
+        let configurationData = try Data(
+            contentsOf: registrar.deepSeekHarnessConfigURL
+        )
+        var entries = try #require(
+            try JSONSerialization.jsonObject(with: configurationData)
+                as? [[String: Any]]
+        )
+        #expect(entries.count == 1)
+        var configuration = try #require(
+            entries[0]["config"] as? [String: Any]
+        )
+        configuration["args"] = []
+        entries[0]["config"] = configuration
+        try JSONSerialization.data(
+            withJSONObject: entries,
+            options: [.prettyPrinted, .sortedKeys]
+        ).write(to: registrar.deepSeekHarnessConfigURL)
+
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .needsUpdate
+        )
+
+        _ = try registrar.register(.deepSeekHarness, commandPath: commandPath)
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .registered
+        )
+        patchText = try String(
+            contentsOf: registrar.deepSeekHarnessPatchURL,
+            encoding: .utf8
+        )
+        #expect(
+            patchText.components(separatedBy: "id: jts-terminal-mcp\n").count
+                - 1 == 1
+        )
+    }
+
+    @Test func mcpDeepSeekHarnessRegistrationRequiresExistingProfileDirectory() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "jts-terminal-dsh-missing-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let registrar = MCPClientRegistrar(homeDirectory: root)
+        let commandPath = try makeFakeJTSExecutable(
+            in: root.appendingPathComponent("Installed", isDirectory: true)
+        )
+
+        #expect(throws: MCPClientRegistrationError.self) {
+            _ = try registrar.register(
+                .deepSeekHarness,
+                commandPath: commandPath
+            )
+        }
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: registrar.deepSeekHarnessProfileDirectoryURL.path
+            )
+        )
+    }
+
+    @Test func mcpDeepSeekHarnessRegistrationFailsClosedOnConflictingIncludeRow() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "jts-terminal-dsh-conflict-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let registrar = MCPClientRegistrar(homeDirectory: root)
+        try FileManager.default.createDirectory(
+            at: registrar.deepSeekHarnessProfileDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        let commandPath = try makeFakeJTSExecutable(
+            in: root.appendingPathComponent("Installed", isDirectory: true)
+        )
+        try """
+        - insert:
+            - id: jts-terminal-mcp
+              name: cordis:include
+              config:
+                path: "/tmp/other-jts-terminal-mcp.json"
+                initial: []
+        """.write(
+            to: registrar.deepSeekHarnessPatchURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        let originalPatch = try String(
+            contentsOf: registrar.deepSeekHarnessPatchURL,
+            encoding: .utf8
+        )
+
+        do {
+            _ = try registrar.register(
+                .deepSeekHarness,
+                commandPath: commandPath
+            )
+            Issue.record("expected a conflicting include row to fail closed")
+        } catch let error as MCPClientRegistrationError {
+            guard case .deepSeekHarnessConfigurationConflict = error else {
+                Issue.record("unexpected error: \(error)")
+                return
+            }
+        }
+
+        #expect(
+            try String(
+                contentsOf: registrar.deepSeekHarnessPatchURL,
+                encoding: .utf8
+            ) == originalPatch
+        )
+    }
+
+    @Test func mcpDeepSeekHarnessStatusDetectsMissingIncludeAndConfiguration() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "jts-terminal-dsh-status-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let registrar = MCPClientRegistrar(
+            homeDirectory: root,
+            registrationEvidenceStore: .disabled
+        )
+        try FileManager.default.createDirectory(
+            at: registrar.deepSeekHarnessProfileDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        let commandPath = try makeFakeJTSExecutable(
+            in: root.appendingPathComponent("Installed", isDirectory: true)
+        )
+        _ = try registrar.register(.deepSeekHarness, commandPath: commandPath)
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .registered
+        )
+
+        try """
+        - insert:
+            - id: unrelated-entry
+              name: cordis:include
+              config:
+                path: "/tmp/unrelated.json"
+                initial: []
+        """.write(
+            to: registrar.deepSeekHarnessPatchURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .needsUpdate
+        )
+
+        _ = try registrar.register(.deepSeekHarness, commandPath: commandPath)
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .registered
+        )
+
+        try FileManager.default.removeItem(
+            at: registrar.deepSeekHarnessConfigURL
+        )
+        #expect(
+            registrar.registrationStatus(
+                for: .deepSeekHarness,
+                commandPath: commandPath
+            ).state == .notRegistered
+        )
+    }
+
     @Test func mcpClientRegistrationStatusReportsMissingRegisteredStaleAndInvalidConfigs() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("jts-terminal-mcp-status-\(UUID().uuidString)", isDirectory: true)
@@ -3942,6 +4721,11 @@ struct JTSTerminalTests {
         #expect(missingStatuses.map(\.client) == MCPClientKind.registrationDisplayOrder)
         #expect(missingStatuses.map(\.state) == Array(repeating: .notRegistered, count: MCPClientKind.registrationDisplayOrder.count))
 
+        // DeepSeek Harness only registers into an existing desktop profile.
+        try FileManager.default.createDirectory(
+            at: registrar.deepSeekHarnessProfileDirectoryURL,
+            withIntermediateDirectories: true
+        )
         for client in MCPClientKind.registrationDisplayOrder {
             _ = try registrar.register(client, commandPath: commandPath)
         }
@@ -4024,6 +4808,10 @@ struct JTSTerminalTests {
             .appendingPathComponent("JTS Terminal")
             .path
 
+        try FileManager.default.createDirectory(
+            at: registrar.deepSeekHarnessProfileDirectoryURL,
+            withIntermediateDirectories: true
+        )
         for client in MCPClientKind.registrationDisplayOrder {
             _ = try registrar.register(client, commandPath: registeredCommandPath)
         }
@@ -4032,7 +4820,9 @@ struct JTSTerminalTests {
         #expect(registeredStatuses.map(\.state) == Array(repeating: .registered, count: MCPClientKind.registrationDisplayOrder.count))
 
         let movedStatuses = registrar.registrationStatuses(commandPath: currentCommandPath)
-        #expect(movedStatuses.map(\.state) == Array(repeating: .needsUpdate, count: MCPClientKind.registrationDisplayOrder.count))
+        for status in movedStatuses {
+            #expect(status.state == .needsUpdate)
+        }
 
         try """
         [mcp_servers.jts-terminal]
@@ -4437,13 +5227,14 @@ struct JTSTerminalTests {
             remotePath: "~/artifact.zip"
         )
 
+        let accountHome = MCPClientHostEnvironment.accountHomeDirectory().path
         #expect(arguments.prefix(2).elementsEqual(["-P", "2200"]))
         #expect(arguments.contains("-i"))
-        #expect(arguments.contains("\(NSHomeDirectory())/.ssh/deploy"))
+        #expect(arguments.contains("\(accountHome)/.ssh/deploy"))
         #expect(arguments.contains("-o"))
         #expect(arguments.contains("ProxyJump=bastion.example.com"))
         expectManagedHostKeyOptions(in: arguments)
-        #expect(arguments.contains("\(NSHomeDirectory())/artifact.zip"))
+        #expect(arguments.contains("\(accountHome)/artifact.zip"))
         #expect(arguments.contains("deploy@example.com:'~/artifact.zip'"))
     }
 
@@ -4502,13 +5293,14 @@ struct JTSTerminalTests {
 
         let arguments = SSHCommandBuilder.sftpBatchArguments(for: session)
 
+        let accountHome = MCPClientHostEnvironment.accountHomeDirectory().path
         #expect(arguments.contains("-b"))
         #expect(arguments.contains("-"))
         #expect(arguments.contains("-P"))
         #expect(arguments.contains("2200"))
         #expect(arguments.contains("-J"))
         #expect(arguments.contains("bastion.example.com"))
-        #expect(arguments.contains("\(NSHomeDirectory())/.ssh/files"))
+        #expect(arguments.contains("\(accountHome)/.ssh/files"))
         #expect(arguments.contains("BatchMode=yes"))
         #expect(!arguments.contains("RequestTTY=force"))
         expectManagedHostKeyOptions(in: arguments)
@@ -4550,8 +5342,9 @@ struct JTSTerminalTests {
             newPath: "~/new file.txt"
         )
 
+        let accountHome = MCPClientHostEnvironment.accountHomeDirectory().path
         #expect(upload.contains("@put -R "))
-        #expect(upload.contains("'\(NSHomeDirectory())/local folder'"))
+        #expect(upload.contains("'\(accountHome)/local folder'"))
         #expect(upload.contains("'remote folder/it.txt'"))
         #expect(upload.hasSuffix("@quit\n"))
         #expect(rename.contains("@rename 'old file.txt' 'new file.txt'"))
@@ -4816,8 +5609,9 @@ struct JTSTerminalTests {
         #expect(arguments.contains("ExitOnForwardFailure=yes"))
         #expect(arguments.contains("-L"))
         #expect(arguments.contains("127.0.0.1:15432:db.internal:5432"))
+        let accountHome = MCPClientHostEnvironment.accountHomeDirectory().path
         #expect(arguments.contains("-i"))
-        #expect(arguments.contains("\(NSHomeDirectory())/.ssh/tunnel"))
+        #expect(arguments.contains("\(accountHome)/.ssh/tunnel"))
         #expect(arguments.contains("-J"))
         #expect(arguments.contains("edge.example.com"))
         #expect(arguments.contains("deploy@bastion.example.com"))
@@ -5262,6 +6056,51 @@ struct JTSTerminalTests {
         #expect(!transcript.contains("__JTS_MCP_END"))
     }
 
+    @Test func ptySessionMCPCommandTranscriptLabelsEachRequest() async throws {
+        let session = await MainActor.run {
+            InteractiveProcessSession()
+        }
+
+        await MainActor.run {
+            session.start(
+                executable: "/bin/sh",
+                arguments: [],
+                label: "mcp request label test"
+            )
+            session.setMCPControlEnabled(true)
+        }
+
+        let first = try await session.runMCPCommand(
+            command: "printf 'FIRST_REQUEST_BODY\\n'",
+            timeoutSeconds: 3,
+            maxOutputBytes: 256
+        )
+        let second = try await session.runMCPCommand(
+            command: "printf 'SECOND_REQUEST_BODY\\n'",
+            timeoutSeconds: 3,
+            maxOutputBytes: 256
+        )
+        let transcript = await MainActor.run {
+            session.transcript
+        }
+
+        await MainActor.run {
+            session.stop()
+        }
+
+        #expect(first.displayID.count == 8)
+        #expect(second.displayID.count == 8)
+        #expect(first.displayID != second.displayID)
+        #expect(transcript.contains("[JTS MCP \(first.displayID)] start"))
+        #expect(transcript.contains("[JTS MCP \(first.displayID)] exit 0"))
+        #expect(transcript.contains("[JTS MCP \(second.displayID)] start"))
+        #expect(transcript.contains("[JTS MCP \(second.displayID)] exit 0"))
+        #expect(transcript.contains("FIRST_REQUEST_BODY"))
+        #expect(transcript.contains("SECOND_REQUEST_BODY"))
+        #expect(!first.stdout.contains("[JTS MCP"))
+        #expect(!second.stdout.contains("[JTS MCP"))
+    }
+
     @Test func ptySessionRunsLongMCPCommandThroughChunkedInput() async throws {
         let session = await MainActor.run {
             InteractiveProcessSession()
@@ -5311,14 +6150,20 @@ struct JTSTerminalTests {
             timeoutSeconds: 1,
             maxOutputBytes: 64
         )
-        let (isEnabled, recovery) = await MainActor.run {
-            (session.isMCPControlEnabled, session.structuredCommandRecovery)
+        let (isEnabled, recovery, transcript) = await MainActor.run {
+            (
+                session.isMCPControlEnabled,
+                session.structuredCommandRecovery,
+                session.transcript
+            )
         }
 
         #expect(result.timedOut)
         #expect(result.exitCode == -1)
         #expect(isEnabled)
         #expect(recovery?.reason == .timedOut)
+        #expect(transcript.contains("[JTS MCP \(result.displayID)]"))
+        #expect(transcript.contains("MCP command timed out"))
 
         do {
             _ = try await session.runMCPCommand(
@@ -5450,6 +6295,48 @@ struct JTSTerminalTests {
         #expect(transcriptContainsMarker("ECHO_STATE:ON"))
         #expect(!transcriptContainsMarker("ECHO_STATE:OFF"))
         #expect(process.confirmStructuredCommandRecovery(id: recovery.id))
+        process.stop()
+    }
+
+    @MainActor
+    @Test func confirmStructuredCommandRecoveryRestoresInputEcho() async throws {
+        let process = InteractiveProcessSession()
+        process.start(
+            executable: "/bin/sh",
+            arguments: [],
+            label: "recovery echo restore shell"
+        )
+        process.setMCPControlEnabled(true)
+
+        let result = try await process.runMCPCommand(
+            command: "sleep 2",
+            timeoutSeconds: 1,
+            maxOutputBytes: 64
+        )
+        #expect(result.timedOut)
+        let recovery = try #require(process.structuredCommandRecovery)
+
+        // Let the timeout path's interrupt and restore settle at a prompt, then
+        // reproduce the reported stuck state by disabling echo behind it.
+        try await Task.sleep(for: .milliseconds(300))
+        process.sendRaw("stty -echo\r")
+        try await Task.sleep(for: .milliseconds(120))
+
+        #expect(process.confirmStructuredCommandRecovery(id: recovery.id))
+        try await Task.sleep(for: .milliseconds(200))
+        process.sendRaw(
+            "if stty -a | grep -Eq '(^|[;[:space:]])-echo([;[:space:]]|$)'; then printf 'ECHO_AFTER_RECOVERY:%s\\n' O\"\"FF; else printf 'ECHO_AFTER_RECOVERY:%s\\n' O\"\"N; fi\r"
+        )
+
+        let deadline = Date().addingTimeInterval(3)
+        while !process.transcript.contains("ECHO_AFTER_RECOVERY:ON"),
+              !process.transcript.contains("ECHO_AFTER_RECOVERY:OFF"),
+              Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(process.transcript.contains("ECHO_AFTER_RECOVERY:ON"))
+        #expect(!process.transcript.contains("ECHO_AFTER_RECOVERY:OFF"))
         process.stop()
     }
 
@@ -6897,19 +7784,19 @@ struct JTSTerminalTests {
         try context.save()
 
         let store = TerminalWorkspaceStore()
-        let enabledWorkspace = store.workspace(for: enabled.persistentModelID)
+        let enabledWorkspace = store.aiWorkspace(for: enabled.persistentModelID)
         let enabledPane = try #require(enabledWorkspace.selectedTab?.panes.first)
         let enabledProcess = try #require(enabledWorkspace.processSession(for: enabledPane))
         enabledProcess.start(executable: "/bin/sh", arguments: [], label: "enabled shell")
         enabledProcess.setMCPControlEnabled(true)
 
-        let disabledWorkspace = store.workspace(for: disabled.persistentModelID)
+        let disabledWorkspace = store.aiWorkspace(for: disabled.persistentModelID)
         let disabledPane = try #require(disabledWorkspace.selectedTab?.panes.first)
         let disabledProcess = try #require(disabledWorkspace.processSession(for: disabledPane))
         disabledProcess.start(executable: "/bin/sh", arguments: [], label: "disabled shell")
         disabledProcess.setMCPControlEnabled(true)
 
-        let localWorkspace = store.workspace(for: local.persistentModelID, initialKind: .localShell)
+        let localWorkspace = store.aiWorkspace(for: local.persistentModelID, initialKind: .localShell)
         let localPane = try #require(localWorkspace.selectedTab?.panes.first)
         let localProcess = try #require(localWorkspace.processSession(for: localPane))
         localProcess.start(executable: "/bin/sh", arguments: [], label: "local root shell")
@@ -6946,7 +7833,7 @@ struct JTSTerminalTests {
         try context.save()
 
         let store = TerminalWorkspaceStore()
-        let workspace = store.workspace(for: session.persistentModelID)
+        let workspace = store.aiWorkspace(for: session.persistentModelID)
         let pane = try #require(workspace.selectedTab?.panes.first)
         let process = try #require(workspace.processSession(for: pane))
         process.start(executable: "/bin/sh", arguments: [], label: "temporary mcp control")
@@ -6977,7 +7864,7 @@ struct JTSTerminalTests {
         try context.save()
 
         let store = TerminalWorkspaceStore()
-        let workspace = store.workspace(for: session.persistentModelID)
+        let workspace = store.aiWorkspace(for: session.persistentModelID)
         workspace.addTab(kind: .ssh)
         let firstPane = try #require(workspace.tabs.first?.panes.first)
         workspace.setMCPName("prod-root", for: firstPane.id)
@@ -7023,7 +7910,7 @@ struct JTSTerminalTests {
         try context.save()
 
         let store = TerminalWorkspaceStore()
-        let workspace = store.workspace(for: remote.persistentModelID)
+        let workspace = store.aiWorkspace(for: remote.persistentModelID)
         let pane = try #require(workspace.selectedTab?.panes.first)
         let process = try #require(workspace.processSession(for: pane))
         process.start(executable: "/bin/sh", arguments: [], label: "bridge shell")
@@ -7083,7 +7970,7 @@ struct JTSTerminalTests {
         try context.save()
 
         let store = TerminalWorkspaceStore()
-        let workspace = store.workspace(for: local.persistentModelID, initialKind: .localShell)
+        let workspace = store.aiWorkspace(for: local.persistentModelID, initialKind: .localShell)
         let pane = try #require(workspace.selectedTab?.panes.first)
         let process = try #require(workspace.processSession(for: pane))
         process.start(executable: "/bin/sh", arguments: [], label: "local root shell")
@@ -7236,18 +8123,21 @@ struct JTSTerminalTests {
         }
     }
 
-    @Test func terminalGridMetricsClampTransientTinySwiftUISizes() async throws {
-        let tinyGrid = TerminalGridMetrics.clampedGrid(columns: 2, rows: 1)
-        let tinyPixelSize = TerminalGridMetrics.clampedPixelSize(CGSize(width: 1, height: 1))
-
-        #expect(tinyGrid.columns == TerminalGridMetrics.minimumColumns)
-        #expect(tinyGrid.rows == TerminalGridMetrics.minimumRows)
-        #expect(tinyPixelSize.width == TerminalGridMetrics.minimumPixelSize.width)
-        #expect(tinyPixelSize.height == TerminalGridMetrics.minimumPixelSize.height)
-
-        let largePixelSize = TerminalGridMetrics.clampedPixelSize(CGSize(width: 1200, height: 800))
-        #expect(largePixelSize.width == 1200)
-        #expect(largePixelSize.height == 800)
+    @Test func terminalGridMetricsRejectTransientTinySwiftUISizes() async throws {
+        #expect(TerminalGridMetrics.isDegeneratePixelSize(.zero))
+        #expect(TerminalGridMetrics.isDegeneratePixelSize(CGSize(width: 1, height: 1)))
+        #expect(TerminalGridMetrics.resolvedLiveFrameSize(
+            CGSize(width: 1, height: 1),
+            current: .zero
+        ) == TerminalGridMetrics.preferredPixelSize)
+        #expect(TerminalGridMetrics.resolvedLiveFrameSize(
+            CGSize(width: 1, height: 1),
+            current: CGSize(width: 1200, height: 800)
+        ) == nil)
+        #expect(TerminalGridMetrics.resolvedLiveFrameSize(
+            CGSize(width: 1200, height: 800),
+            current: CGSize(width: 640, height: 192)
+        ) == CGSize(width: 1200, height: 800))
     }
 
     @Test func terminalRightClickPolicyShowsCopyMenuForSelectedTextOtherwisePastes() async throws {
@@ -7546,8 +8436,8 @@ struct JTSTerminalTests {
     @Test func appStoreReviewLinksUseHTTPSURLs() async throws {
         for link in AppStoreReviewLinks.allCases {
             #expect(link.url.scheme == "https")
-            #expect(link.url.host == "www.lljts.com")
-            #expect(!link.url.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(link.url.host == "github.com")
+            #expect(link.url.path.hasPrefix("/leixyou/JTS-Terminal-2.0/"))
         }
     }
 
@@ -7804,67 +8694,6 @@ struct JTSTerminalTests {
         #expect(chineseConnectionText.contains("Companion 为可选"))
     }
 
-    @Test func terminalFollowOutputPolicyKeepsStreamingOutputPinnedToBottom() async throws {
-        #expect(TerminalFollowOutputPolicy.shouldFollowOutput(currentlyFollowing: true, canScroll: true, scrollPosition: 0.25, fedText: "line\n"))
-        #expect(TerminalFollowOutputPolicy.shouldFollowOutput(currentlyFollowing: false, canScroll: false, scrollPosition: 0, fedText: "line\n"))
-        #expect(TerminalFollowOutputPolicy.shouldFollowOutput(currentlyFollowing: false, canScroll: true, scrollPosition: 0.99, fedText: "line\n"))
-        #expect(!TerminalFollowOutputPolicy.shouldFollowOutput(currentlyFollowing: false, canScroll: true, scrollPosition: 0.5, fedText: "line\n"))
-        #expect(TerminalFollowOutputPolicy.shouldFollowAfterUserScroll(position: 1.0))
-        #expect(!TerminalFollowOutputPolicy.shouldFollowAfterUserScroll(position: 0.4))
-    }
-
-    @Test func terminalFollowOutputPolicyDoesNotForceScrollForCarriageReturnRefreshes() async throws {
-        #expect(!TerminalFollowOutputPolicy.shouldAutoScroll(after: "\rTesting: https://example.test/admin"))
-        #expect(!TerminalFollowOutputPolicy.shouldFollowOutput(currentlyFollowing: true, canScroll: true, scrollPosition: 1.0, fedText: "\rTesting: https://example.test/admin"))
-        #expect(TerminalFollowOutputPolicy.shouldAutoScroll(after: "\rTesting: https://example.test/admin\n"))
-        #expect(TerminalFollowOutputPolicy.shouldFollowOutput(currentlyFollowing: true, canScroll: true, scrollPosition: 1.0, fedText: "\rTesting: https://example.test/admin\n"))
-    }
-
-    @Test func terminalOutputFeedPolicyPreservesDirectoryListingsAsRegularOutput() async throws {
-        let listing = "total 2\r\ndrwxr-x--- 24 ubuntu ubuntu 4096 May 12 09:43 .\r\n-rw-r--r-- 1 ubuntu ubuntu 4 May 12 09:44 robot.tar\r\n"
-
-        #expect(TerminalOutputFeedPolicy.isRefreshOnly("\rTesting: https://example.test/admin"))
-        #expect(!TerminalOutputFeedPolicy.isRefreshOnly(listing))
-        #expect(!TerminalFollowOutputPolicy.shouldFollowOutput(
-            currentlyFollowing: true,
-            canScroll: true,
-            scrollPosition: 1.0,
-            fedText: "\rTesting: https://example.test/admin",
-            isRefreshOnly: TerminalOutputFeedPolicy.isRefreshOnly("\rTesting: https://example.test/admin")
-        ))
-        #expect(TerminalFollowOutputPolicy.shouldFollowOutput(
-            currentlyFollowing: true,
-            canScroll: true,
-            scrollPosition: 1.0,
-            fedText: listing,
-            isRefreshOnly: TerminalOutputFeedPolicy.isRefreshOnly(listing)
-        ))
-    }
-
-    @Test func terminalANSIParserPreservesColorRuns() async throws {
-        let frame = TerminalANSIParser.render("ok \u{1b}[31mred\u{1b}[0m done", columns: 80)
-
-        #expect(frame.plainText == "ok red done")
-        #expect(frame.lines[0].runs.count == 3)
-        #expect(frame.lines[0].runs[1].text == "red")
-        #expect(frame.lines[0].runs[1].style.foreground == .basic(1))
-    }
-
-    @Test func terminalANSIParserHandlesCarriageReturnAndClearLine() async throws {
-        let frame = TerminalANSIParser.render("abcdef\rxy\u{1b}[K", columns: 80)
-
-        #expect(frame.plainText == "xy")
-        #expect(frame.cursorColumn == 2)
-    }
-
-    @Test func terminalANSIParserHandlesClearScreenAndCursorHome() async throws {
-        let frame = TerminalANSIParser.render("one\ntwo\u{1b}[2J\u{1b}[Hclean", columns: 80)
-
-        #expect(frame.plainText == "clean")
-        #expect(frame.cursorRow == 0)
-        #expect(frame.cursorColumn == 5)
-    }
-
     @Test func terminalTranscriptDeltaTrackerAppendsOnlyNewOutput() async throws {
         var tracker = TerminalTranscriptDeltaTracker()
 
@@ -8083,6 +8912,7 @@ struct JTSTerminalTests {
         )
         session.mcpEnabled = true
         session.mcpAlwaysAllowTerminalControl = true
+        session.mcpAllowSudo = true
         session.mcpAlias = "prod-api"
 
         let data = try SessionProfileCodec.encode(sessions: [session])
@@ -8101,6 +8931,7 @@ struct JTSTerminalTests {
         #expect(decoded[0].remotePath == "/srv/api")
         #expect(decoded[0].mcpEnabled)
         #expect(decoded[0].mcpAlwaysAllowTerminalControl)
+        #expect(decoded[0].mcpAllowSudo)
         #expect(decoded[0].mcpAlias == "prod-api")
 
         let imported = decoded[0].makeSession()
@@ -8109,6 +8940,7 @@ struct JTSTerminalTests {
         #expect(imported.folderDisplayName == "Production")
         #expect(imported.mcpEnabled)
         #expect(imported.mcpAlwaysAllowTerminalControl)
+        #expect(!imported.mcpAllowSudo)
     }
 
     @MainActor
@@ -8120,6 +8952,7 @@ struct JTSTerminalTests {
         )
         session.mcpEnabled = true
         session.mcpAlwaysAllowTerminalControl = true
+        session.mcpAllowSudo = true
         session.mcpAlias = "root-local"
 
         let data = try SessionProfileCodec.encode(sessions: [session])
@@ -8132,6 +8965,7 @@ struct JTSTerminalTests {
         #expect(decoded[0].folder == "Local")
         #expect(decoded[0].mcpEnabled)
         #expect(decoded[0].mcpAlwaysAllowTerminalControl)
+        #expect(!decoded[0].mcpAllowSudo)
         #expect(decoded[0].mcpAlias == "root-local")
         #expect(imported.connectionType == .localShell)
         #expect(imported.isConnectable)

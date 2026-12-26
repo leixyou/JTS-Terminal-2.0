@@ -136,6 +136,59 @@ nonisolated enum SSHCredentialVaultAccess {
     }
 }
 
+/// Optional vault namespace for a sudo password that differs from the saved
+/// SSH connection password. The value is never exported with a profile and is
+/// read only by the local MCP process when the profile explicitly enables AI
+/// sudo. An empty separate value means "use the saved SSH password".
+nonisolated enum SudoCredentialStore {
+    static let accountPrefix = "sudo:"
+
+    static func account(sshAccount: String) -> String {
+        accountPrefix + sshAccount
+    }
+
+    static func save(secret: String, sshAccount: String) throws {
+        try SSHCredentialVaultAccess.save(
+            secret: secret,
+            account: account(sshAccount: sshAccount)
+        )
+    }
+
+    static func read(sshAccount: String) throws -> String? {
+        try SSHCredentialVaultAccess.read(
+            account: account(sshAccount: sshAccount)
+        )
+    }
+
+    static func delete(sshAccount: String) throws {
+        try SSHCredentialVaultAccess.delete(
+            account: account(sshAccount: sshAccount)
+        )
+    }
+
+    static func hasSavedPassword(sshAccount: String) throws -> Bool {
+        guard let value = try read(sshAccount: sshAccount) else {
+            return false
+        }
+        return !value.isEmpty
+    }
+
+    /// A separately saved sudo password takes precedence; otherwise the tool
+    /// falls back to the saved SSH connection password.
+    static func preferredPassword(
+        separate: String?,
+        ssh: String?
+    ) -> String? {
+        if let separate, !separate.isEmpty {
+            return separate
+        }
+        if let ssh, !ssh.isEmpty {
+            return ssh
+        }
+        return nil
+    }
+}
+
 nonisolated final class EncryptedCredentialVault: @unchecked Sendable {
     private static let algorithm = "AES-256-GCM+RSA-OAEP-SHA256"
     private static let keychainService = "com.lljts.JTSTerminal.vault-master-key.v3"

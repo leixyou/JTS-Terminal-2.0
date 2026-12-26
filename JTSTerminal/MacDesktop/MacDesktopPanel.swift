@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MacDesktopPanel: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @Bindable var session: RemoteSession
@@ -11,79 +12,103 @@ struct MacDesktopPanel: View {
     @State private var hasInputFocus = false
     @State private var showsPairing = false
 
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Label(workspace.hostName, systemImage: "display.2")
-                    .font(.headline)
+            HStack(spacing: 10) {
+                Image(systemName: "display.2")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.humanAccent)
+                Text(workspace.hostName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
                     .lineLimit(1)
-                Text(workspace.status.title)
-                    .font(.caption)
-                    .foregroundStyle(workspace.isConnected ? .green : .secondary)
-                    .accessibilityIdentifier("mac-desktop-status")
-                Spacer()
+                ObsidianStatusPill(
+                    text: workspace.status.title,
+                    tone: workspace.isConnected ? .emerald : (workspace.isBusy ? .amber : .neutral),
+                    dot: true
+                )
+                .accessibilityIdentifier("mac-desktop-status")
+
+                Spacer(minLength: 8)
+
                 if workspace.hasSavedPairing {
                     Toggle(language.localized("Auto Reconnect", "自动重连"), isOn: Binding(get: { workspace.autoReconnect }, set: workspace.setAutoReconnect))
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        .help(language.localized(
-                            "Connects when this Mac profile opens and reconnects with the approved device credential after network interruptions. Disconnect or Cancel stops reconnecting.",
-                            "打开此 Mac 配置时自动连接；网络中断后使用已批准的设备凭证重连。断开或取消会停止本次重连。"
-                        ))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondaryText)
                         .accessibilityIdentifier("mac-desktop-auto-reconnect-toggle")
                 }
                 if workspace.isConnected {
                     Toggle(language.localized("Control", "控制"), isOn: $workspace.controlsEnabled)
                         .toggleStyle(.switch)
                         .controlSize(.small)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondaryText)
                         .disabled(!workspace.canControl)
-                        .help(language.localized(
-                            "When off, you only view the desktop; keyboard and mouse stay on this Mac.",
-                            "关闭后只查看桌面；键盘和鼠标留在当前 Mac。"
-                        ))
-                    Button(language.localized("Disconnect", "断开"), systemImage: "xmark.circle") { workspace.disconnect() }
+                    Button(language.localized("Disconnect", "断开")) { workspace.disconnect() }
+                        .buttonStyle(ObsidianButtonStyle(tone: .danger, compact: true))
                         .accessibilityIdentifier("mac-desktop-disconnect-button")
                 } else if workspace.isBusy {
                     ProgressView().controlSize(.small)
                     Button(language.localized("Cancel", "取消")) { workspace.disconnect() }
+                        .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                 } else if workspace.hasSavedPairing {
-                    Button(language.localized("Connect Desktop", "连接桌面"), systemImage: "display.2") { connect() }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("mac-desktop-connect-button")
+                    Button {
+                        connect()
+                    } label: {
+                        Label(language.localized("Connect Desktop", "连接桌面"), systemImage: "display.2")
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+                    .accessibilityIdentifier("mac-desktop-connect-button")
                 }
-                Button(language.localized("Pairing", "配对"), systemImage: "link") { showsPairing.toggle() }
-                    .help(language.localized(
-                        "Connect a new Mac or manage the pairing saved in the encrypted vault.",
-                        "连接新的 Mac 或管理保存在加密凭据库中的配对。"
-                    ))
+                Button {
+                    showsPairing.toggle()
+                } label: {
+                    Label(language.localized("Pairing", "配对"), systemImage: "link")
+                }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
             }
-            .padding(10)
-            Divider()
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(palette.topBarBackground)
+
+            Rectangle().fill(palette.hairline).frame(height: 1)
 
             if let error = workspace.errorMessage {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .accessibilityIdentifier("mac-desktop-error")
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(palette.rose)
+                    Text(error)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.rose)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(palette.rosePillFill.opacity(0.45))
+                .accessibilityIdentifier("mac-desktop-error")
+                Rectangle().fill(palette.hairline).frame(height: 1)
             }
             if let notice = workspace.notice {
                 Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondaryText)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-            }
-
-            if showsPairing || (!workspace.hasSavedPairing && !workspace.isConnected) {
-                MacDesktopPairingPanel(session: session, workspace: workspace)
-                    .padding(16)
-                Divider()
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(palette.subBarBackground)
             }
 
             if let image = workspace.image {
+                if showsPairing {
+                    MacDesktopPairingPanel(session: session, workspace: workspace)
+                        .padding(16)
+                        .background(palette.windowBackground)
+                    Rectangle().fill(palette.hairline).frame(height: 1)
+                }
                 MacDesktopSurface(
                     image: image,
                     acceptsInput: workspace.acceptsInput,
@@ -94,40 +119,64 @@ struct MacDesktopPanel: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityIdentifier("mac-desktop-surface")
             } else {
-                VStack(spacing: 12) {
-                    if workspace.isBusy || workspace.isConnected {
-                        ProgressView()
-                        Text(waitingMessage)
-                    } else {
-                        Image(systemName: "display.2").font(.system(size: 42)).foregroundStyle(.secondary)
-                        Text(language.localized("Bring another Mac into this workspace", "把另一台 Mac 放进当前工作区"))
-                            .font(.title3.weight(.medium))
-                        Text(language.localized(
-                            "Install and open JTS Mac Companion on the other Mac, then paste its pairing invitation here.",
-                            "在对方 Mac 安装并开启 JTS Mac Companion，将它的配对邀请粘贴到这里。"
-                        ))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if workspace.isBusy || workspace.isConnected {
+                            ObsidianCard(padding: 28) {
+                                VStack(spacing: 12) {
+                                    ProgressView()
+                                    Text(waitingMessage)
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(palette.primaryText)
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                        }
+                        if showsPairing || (!workspace.hasSavedPairing && !workspace.isConnected) {
+                            MacDesktopPairingPanel(session: session, workspace: workspace)
+                        } else if workspace.hasSavedPairing && !workspace.isBusy && !workspace.isConnected {
+                            ObsidianCard(padding: 22) {
+                                HStack(spacing: 14) {
+                                    Image(systemName: "checkmark.shield.fill")
+                                        .font(.system(size: 24))
+                                        .foregroundStyle(palette.emerald)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(language.localized("LAN Direct Pairing Saved", "已保存局域网直连配对"))
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(palette.primaryText)
+                                        Text("\(session.host):\(session.port)")
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(palette.secondaryText)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        connect()
+                                    } label: {
+                                        Label(language.localized("Connect Desktop", "连接桌面"), systemImage: "display.2")
+                                    }
+                                    .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                                }
+                            }
+                        }
                     }
+                    .padding(24)
+                    .frame(maxWidth: 920, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .padding(30)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(palette.windowBackground)
             }
 
-            Divider()
-            HStack(spacing: 10) {
+            ObsidianFooterBar {
                 Label(inputStatus, systemImage: hasInputFocus ? "keyboard" : "cursorarrow")
                 Spacer()
                 if workspace.frameSize.width > 0 {
                     Text("\(Int(workspace.frameSize.width)) × \(Int(workspace.frameSize.height))")
+                        .font(.system(size: 11, design: .monospaced))
                 }
-                Label(language.localized("Encrypted connection", "加密连接"), systemImage: "lock.shield")
+                Label(language.localized("Encrypted LAN · TLS-PSK", "局域网加密直连 · TLS-PSK"), systemImage: "lock.shield")
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
         }
+        .background(palette.windowBackground)
         .onAppear { workspace.prepare(for: session) }
         .onChange(of: session.connectionKey) { _, _ in workspace.prepare(for: session) }
         .onChange(of: workspace.controlsEnabled) { _, enabled in if !enabled { workspace.releaseInput() } }
@@ -164,46 +213,76 @@ struct MacDesktopPanel: View {
 
 struct MacDesktopPairingPanel: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
     @Bindable var session: RemoteSession
     @ObservedObject var workspace: MacDesktopWorkspaceState
     @State private var confirmsForget = false
 
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label(language.localized("Mac Desktop Pairing", "Mac 桌面配对"), systemImage: "link")
-                .font(.headline)
-            Text(language.localized(
-                "Turn on Companion sharing on the other Mac and copy its pairing invitation. The first connection needs approval on that Mac; later connections reuse the device credential saved in the encrypted vault.",
-                "在对方 Mac 开启 Companion 共享，复制配对邀请。首次连接需要对方 Mac 批准；之后可使用保存在加密凭据库的设备凭证重新连接。"
-            ))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            SecureField(language.localized("Paste the jtsmac:// pairing invitation", "粘贴 jtsmac:// 配对邀请"), text: $workspace.invitationCode)
-                .textFieldStyle(.roundedBorder)
-                .disabled(workspace.isBusy || workspace.isConnected)
-                .onSubmit(connect)
-                .accessibilityIdentifier("mac-desktop-invitation-field")
-            HStack {
-                Button(language.localized("Pair and Connect", "配对并连接"), systemImage: "display.2", action: connect)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(workspace.invitationCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || workspace.isBusy || workspace.isConnected)
-                    .accessibilityIdentifier("mac-desktop-pair-button")
-                if workspace.hasSavedPairing {
-                    Label(language.localized("Device pairing saved", "已保存设备配对"), systemImage: "checkmark.shield")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        ObsidianCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label(language.localized("Mac Desktop LAN Pairing", "Mac 桌面局域网直连配对"), systemImage: "link")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(palette.primaryText)
                     Spacer()
-                    Button(language.localized("Forget Pairing", "忘记配对"), role: .destructive) { confirmsForget = true }
-                        .disabled(workspace.isBusy && workspace.status != .reconnecting)
+                    Button {
+                        AppStoreReviewLinks.open(.companionReleases)
+                    } label: {
+                        Label(language.localized("Download Companion", "下载 Mac Companion"), systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                }
+
+                Text(language.localized(
+                    "In JTS Mac Companion on the other Mac, switch to “Embedded · LAN / VPN”, start sharing, and paste the jtsmac:// invitation below.",
+                    "在对方 Mac 的 JTS Mac Companion 中切到「内嵌桌面 · 局域网/VPN」并开启共享，将 jtsmac:// 配对邀请粘贴到下方。"
+                ))
+                .font(.system(size: 12))
+                .foregroundStyle(palette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    ObsidianInputWell(
+                        placeholder: language.localized("Paste the jtsmac:// pairing invitation", "粘贴 jtsmac:// 配对邀请"),
+                        text: $workspace.invitationCode,
+                        monospaced: true,
+                        isSecure: true,
+                        isDisabled: workspace.isBusy || workspace.isConnected,
+                        onSubmit: connect
+                    )
+                    .accessibilityIdentifier("mac-desktop-invitation-field")
+
+                    Button(language.localized("Pair and Connect", "配对并连接"), action: connect)
+                        .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                        .disabled(workspace.invitationCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || workspace.isBusy || workspace.isConnected)
+                        .accessibilityIdentifier("mac-desktop-pair-button")
+                }
+
+                HStack {
+                    if workspace.hasSavedPairing {
+                        ObsidianStatusPill(
+                            text: language.localized("Device pairing saved", "已保存设备配对"),
+                            tone: .emerald,
+                            systemImage: "checkmark.shield.fill"
+                        )
+                        Spacer()
+                        Button(language.localized("Forget Pairing", "忘记配对")) { confirmsForget = true }
+                            .buttonStyle(ObsidianButtonStyle(tone: .danger, compact: true))
+                            .disabled(workspace.isBusy && workspace.status != .reconnecting)
+                    } else {
+                        Text(language.localized(
+                            "The invitation contains a temporary pairing key and expires in 5 minutes.",
+                            "邀请包含临时配对密钥，5 分钟后自动过期，不会进入配置导出。"
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.mutedText)
+                    }
                 }
             }
-            Text(language.localized(
-                "The invitation contains a temporary pairing key. Share it only over a trusted channel; invitations and device credentials are never included in profile exports.",
-                "邀请包含临时配对密钥。请通过可信方式传递；邀请和设备凭证均不会进入配置导出。"
-            ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .onAppear { workspace.prepare(for: session) }
         .confirmationDialog(

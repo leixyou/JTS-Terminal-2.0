@@ -17,16 +17,25 @@ nonisolated enum SSHIdentityFileAccess {
     static func storageKey(for identityFile: String) -> String? {
         let trimmed = identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let expanded = (trimmed as NSString).expandingTildeInPath
+        let expanded = MCPClientHostEnvironment.expandingTilde(in: trimmed)
         return URL(fileURLWithPath: expanded).standardizedFileURL.path
     }
 
     /// Saves read access to a key chosen in the open panel and keeps it
     /// active for the rest of this process.
     @discardableResult
-    static func remember(_ url: URL, defaults: UserDefaults = .standard) -> Bool {
-        guard let key = storageKey(for: url.path),
-              let bookmark = makeBookmark(for: url) else {
+    static func remember(
+        _ url: URL,
+        defaults: UserDefaults = .standard,
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
+    ) -> Bool {
+        guard let key = storageKey(for: url.path) else {
+            return false
+        }
+        guard isSandboxed else {
+            return true
+        }
+        guard let bookmark = makeBookmark(for: url, isSandboxed: isSandboxed) else {
             return false
         }
         var stored = storedBookmarks(defaults: defaults)
@@ -39,22 +48,38 @@ nonisolated enum SSHIdentityFileAccess {
     /// Restores the saved grant for `identityFile` in this process. ssh
     /// processes started afterwards inherit it. A missing or stale bookmark is
     /// ignored; ssh then reports the unreadable key as before.
-    static func activateIfNeeded(for identityFile: String, defaults: UserDefaults = .standard) {
-        guard let key = storageKey(for: identityFile),
+    static func activateIfNeeded(
+        for identityFile: String,
+        defaults: UserDefaults = .standard,
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
+    ) {
+        guard isSandboxed,
+              let key = storageKey(for: identityFile),
               let bookmark = storedBookmarks(defaults: defaults)[key] else {
             return
         }
         registry.activate(key: key, bookmark: bookmark, defaults: defaults)
     }
 
-    static func hasStoredAccess(for identityFile: String, defaults: UserDefaults = .standard) -> Bool {
+    static func hasStoredAccess(
+        for identityFile: String,
+        defaults: UserDefaults = .standard,
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
+    ) -> Bool {
         guard let key = storageKey(for: identityFile) else { return false }
+        guard isSandboxed else { return true }
         return storedBookmarks(defaults: defaults)[key] != nil
     }
 
-    fileprivate static func makeBookmark(for url: URL) -> Data? {
-        try? url.bookmarkData(
-            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+    fileprivate static func makeBookmark(
+        for url: URL,
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
+    ) -> Data? {
+        let options: URL.BookmarkCreationOptions = isSandboxed
+            ? [.withSecurityScope, .securityScopeAllowOnlyReadAccess]
+            : []
+        return try? url.bookmarkData(
+            options: options,
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )

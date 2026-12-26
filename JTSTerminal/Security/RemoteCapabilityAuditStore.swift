@@ -203,6 +203,10 @@ final class RemoteCapabilityAuditStore: ObservableObject {
     }
 
     private let storageURL: URL
+
+    var watchedDirectoryURL: URL {
+        storageURL.deletingLastPathComponent()
+    }
     private let lockURL: URL
     private let retentionDays: Int
     private var lastLoadedStorageStamp: String?

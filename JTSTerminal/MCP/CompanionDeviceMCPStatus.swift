@@ -62,7 +62,12 @@ extension CompanionDeviceMCPHandler {
         let ready = request.action != "unbind" && route?.hasRoute == true && route?.verifiedGrant == binding.grantID
         let device = devices.snapshot?.devices.first { $0.id == binding.deviceID }
         return envelope(request, binding: binding, extra: ["state": request.action == "unbind" ? "unbound" : ready ? "ready" : "disconnected",
-            "ready": ready, "relayURL": device?.relayURL ?? NSNull(), "peerDeviceID": device?.peerDeviceID ?? NSNull(),
+            "ready": ready,
+            "relayURL": device?.hasRelay == true ? device!.relayURL : NSNull(),
+            "directEndpoint": device?.directEndpoint ?? NSNull(),
+            "transportPreference": device?.transportPreference.rawValue ?? NSNull(),
+            "activeTransport": ready ? (route?.activeResolvedRoute?.rawValue ?? NSNull()) : NSNull(),
+            "peerDeviceID": device?.peerDeviceID ?? NSNull(),
             "fileGrantId": binding.fileGrantID?.uuidString.lowercased() ?? NSNull(),
             "rdpGrantId": binding.rdpGrantID?.uuidString.lowercased() ?? NSNull(),
             "capabilities": ready ? route?.capabilities ?? [] : [],

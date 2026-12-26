@@ -46,6 +46,7 @@ struct JTSTerminalApp: App {
             width: MainWindowSizePolicy.preferredContentSize.width,
             height: MainWindowSizePolicy.preferredContentSize.height
         )
+        .windowStyle(.hiddenTitleBar)
         .modelContainer(sharedModelContainer)
         .commands {
             JTSTerminalCommands()
@@ -59,7 +60,7 @@ struct JTSTerminalApp: App {
         // The view sets the localized title; this one names the window in
         // the Window menu before it first opens.
         Window("Companion Devices", id: CompanionDevicesModel.windowID) {
-            CompanionDevicesView()
+            CompanionDevicesWindow()
         }
         .modelContainer(sharedModelContainer)
         .defaultSize(width: 920, height: 640)
@@ -285,6 +286,8 @@ struct JTSTerminalCommandHandlers {
     var newServer: () -> Void
     var showServerProperties: () -> Void
     var openSelectedServer: () -> Void
+    var showHumanMode: () -> Void
+    var showAIMode: () -> Void
     var showDesktop: () -> Void
     var showTerminal: () -> Void
     var showFiles: () -> Void
@@ -403,36 +406,54 @@ private struct JTSTerminalCommands: Commands {
 
         CommandMenu("MCP") {
             ForEach(MCPClientKind.registrationDisplayOrder, id: \.self) { client in
-                let status = mcpRegistrationStatus(for: client)
-                if status.isRegistered {
-                    Menu {
-                        Button(language.localized("Reconfigure", "重新配置")) {
-                            MCPMenuActions.configure(client, language: language)
-                        }
-                        Button(language.localized("Remove Registration…", "移除注册…")) {
-                            MCPMenuActions.remove(client, language: language)
-                        }
-                    } label: {
-                        Label(
-                            mcpRegistrationMenuTitle(for: status),
-                            systemImage: mcpRegistrationMenuSymbol(for: status)
-                        )
-                    }
-                    .help(mcpRegistrationMenuHelp(for: status))
-                } else {
+                if !client.isSupported(isSandboxed: AppSandboxRuntime.isSandboxed) {
                     Button {
-                        MCPMenuActions.perform(
-                            client,
-                            status: status,
-                            language: language
-                        )
+                        MCPMenuActions.configure(client, language: language)
                     } label: {
                         Label(
-                            mcpRegistrationMenuTitle(for: status),
-                            systemImage: mcpRegistrationMenuSymbol(for: status)
+                            language.localized(
+                                "\(client.displayName) — Direct Edition Only",
+                                "\(client.displayName) — 仅限非沙盒直装版"
+                            ),
+                            systemImage: "info.circle"
                         )
                     }
-                    .help(mcpRegistrationMenuHelp(for: status))
+                    .help(language.localized(
+                        "Gemini Desktop runs stdio MCP commands inside macOS /usr/bin/sandbox-exec, which conflicts with App Sandbox. Use the non-sandboxed GitHub Releases Direct edition to connect Gemini Desktop.",
+                        "Gemini Desktop 会在 macOS /usr/bin/sandbox-exec 中启动 stdio MCP 命令，与 App Sandbox 冲突。请使用非沙盒的 GitHub Releases 直装版连接 Gemini Desktop。"
+                    ))
+                } else {
+                    let status = mcpRegistrationStatus(for: client)
+                    if status.isRegistered {
+                        Menu {
+                            Button(language.localized("Reconfigure", "重新配置")) {
+                                MCPMenuActions.configure(client, language: language)
+                            }
+                            Button(language.localized("Remove Registration…", "移除注册…")) {
+                                MCPMenuActions.remove(client, language: language)
+                            }
+                        } label: {
+                            Label(
+                                mcpRegistrationMenuTitle(for: status),
+                                systemImage: mcpRegistrationMenuSymbol(for: status)
+                            )
+                        }
+                        .help(mcpRegistrationMenuHelp(for: status))
+                    } else {
+                        Button {
+                            MCPMenuActions.perform(
+                                client,
+                                status: status,
+                                language: language
+                            )
+                        } label: {
+                            Label(
+                                mcpRegistrationMenuTitle(for: status),
+                                systemImage: mcpRegistrationMenuSymbol(for: status)
+                            )
+                        }
+                        .help(mcpRegistrationMenuHelp(for: status))
+                    }
                 }
             }
 
@@ -456,6 +477,20 @@ private struct JTSTerminalCommands: Commands {
         }
 
         CommandMenu(language.localized("Workspace", "工作区")) {
+            Button(language.localized("Human Mode", "人工模式")) {
+                handlers?.showHumanMode()
+            }
+            .keyboardShortcut("1", modifiers: [.command, .option])
+            .disabled(handlers == nil)
+
+            Button(language.localized("AI Mode", "AI 模式")) {
+                handlers?.showAIMode()
+            }
+            .keyboardShortcut("2", modifiers: [.command, .option])
+            .disabled(handlers == nil)
+
+            Divider()
+
             if supportsWorkspaceFeature(.desktop) {
                 Button(language.localized("Show Desktop", "显示桌面")) {
                     handlers?.showDesktop()
@@ -520,7 +555,7 @@ private struct JTSTerminalCommands: Commands {
 
     private func mcpRegistrationStatus(for client: MCPClientKind) -> MCPClientRegistrationStatus {
         _ = mcpRegistrationRefreshToken
-        let registrar = MCPClientRegistrar()
+        let registrar = MCPMenuActions.makeRegistrar()
         let commandPath = MCPClientConfiguration.commandPath()
         #if JTS_UI_TEST_SUPPORT
         if let fixtureStatus = UITestMCPRegistrationEnvironment
@@ -633,8 +668,9 @@ private struct JTSTerminalCommands: Commands {
 }
 
 enum AppStoreReviewLinks: String, CaseIterable {
-    case support = "https://www.lljts.com/jts-support"
-    case privacyPolicy = "https://www.lljts.com/privacy"
+    case support = "https://github.com/leixyou/JTS-Terminal-2.0/issues"
+    case privacyPolicy = "https://github.com/leixyou/JTS-Terminal-2.0/blob/main/PRIVACY.md"
+    case companionReleases = "https://github.com/leixyou/JTS-Terminal-2.0/releases"
 
     var url: URL {
         URL(string: rawValue)!
@@ -679,6 +715,10 @@ enum MainWindowLifecycle {
         window.title = title
         window.identifier = identifier
         window.tabbingIdentifier = identifier.rawValue
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.styleMask.insert(.fullSizeContentView)
+        window.isMovableByWindowBackground = false
         #if JTS_UI_TEST_SUPPORT
         UITestMainWindowSizeStabilizer.scheduleIfRequested(to: window)
         #endif
@@ -953,6 +993,10 @@ private enum UITestMainWindowSizeStabilizer {
 
 @MainActor
 enum MCPMenuActions {
+    static func makeRegistrar() -> MCPClientRegistrar {
+        MCPClientRegistrar()
+    }
+
     static func perform(
         _ client: MCPClientKind,
         status: MCPClientRegistrationStatus,
@@ -964,14 +1008,23 @@ enum MCPMenuActions {
     /// Removes the jts-terminal entry from the client's configuration and
     /// revokes its registration ID after the user confirms.
     static func remove(_ client: MCPClientKind, language: AppLanguage) {
-        let registrar = MCPClientRegistrar()
+        let registrar = makeRegistrar()
         let configurationURL = registrar.defaultConfigURL(for: client).standardizedFileURL
-        let sharedNote = client.configurationEndpoint == .codex
-            ? language.localized(
+        let sharedNote: String
+        switch client.configurationEndpoint {
+        case .codex:
+            sharedNote = language.localized(
                 " Codex Desktop and Codex CLI share this file, so both lose JTS tools.",
                 " Codex Desktop 与 Codex CLI 共用这个文件，两者都会失去 JTS 工具。"
             )
-            : ""
+        case .geminiDesktop:
+            sharedNote = language.localized(
+                " Gemini Desktop and Antigravity 2.0 share ~/.gemini/config/mcp_config.json, so both lose JTS tools.",
+                " Gemini Desktop 与 Antigravity 2.0 共用 ~/.gemini/config/mcp_config.json，两者都会失去 JTS 工具。"
+            )
+        default:
+            sharedNote = ""
+        }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = language.localized(
@@ -1036,7 +1089,7 @@ enum MCPMenuActions {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         do {
-            let registrar = MCPClientRegistrar()
+            let registrar = makeRegistrar()
             try registrar.registrationRegistry.moveAside()
             try registrar.registrationEvidenceStore.moveAside()
             MCPClientRegistrationStatusRefresh.bump()
@@ -1063,8 +1116,23 @@ enum MCPMenuActions {
         _ client: MCPClientKind,
         language: AppLanguage
     ) {
+        if !client.isSupported(isSandboxed: AppSandboxRuntime.isSandboxed) {
+            showAlert(
+                title: language.localized(
+                    "\(client.displayName) Requires Direct Edition",
+                    "\(client.displayName) 需要非沙盒直装版"
+                ),
+                message: language.localized(
+                    "Gemini Desktop launches local stdio MCP servers inside macOS /usr/bin/sandbox-exec, which terminates sandboxed App Sandbox builds (SIGTRAP). To connect Gemini Desktop, run the non-sandboxed GitHub Releases Direct edition of JTS Terminal. Antigravity, Claude, Codex, Cursor, Grok CLI, and DeepSeek Harness continue to work over stdio in this build.",
+                    "Gemini Desktop 会在 macOS /usr/bin/sandbox-exec 中启动本地 stdio MCP 服务，而开启了 App Sandbox 的版本会因此触发嵌套沙盒终止（SIGTRAP）。如需连接 Gemini Desktop，请使用非沙盒的 GitHub Releases 直装版 JTS Terminal；当前版本中的 Antigravity、Claude、Codex、Cursor、Grok CLI 和 DeepSeek Harness 仍可正常通过 stdio 使用。"
+                ),
+                language: language,
+                style: .informational
+            )
+            return
+        }
         let commandPath = MCPClientConfiguration.commandPath()
-        let registrar = MCPClientRegistrar()
+        let registrar = makeRegistrar()
         var configurationURL = registrar.defaultConfigURL(for: client)
         #if JTS_UI_TEST_SUPPORT
         configurationURL = UITestMCPRegistrationEnvironment
@@ -1212,8 +1280,8 @@ enum MCPMenuActions {
             showAlert(
                 title: language.localized("Registered MCP Client Required", "需要已注册的 MCP 客户端"),
                 message: language.localized(
-                    "JTS Terminal 2.0 configures named MCP clients automatically. Choose Configure for Claude, Cursor, Codex, Grok CLI, or Antigravity; JTS Terminal will determine the canonical endpoint, preserve unrelated settings, and request one macOS authorization only when required.",
-                    "JTS Terminal 2.0 会自动配置指定的 MCP 客户端。请为 Claude、Cursor、Codex、Grok CLI 或 Antigravity 选择“配置”；JTS Terminal 会确定标准端点、保留无关设置，并仅在 macOS 必须授权时请求一次系统许可。"
+                    "JTS Terminal 2.0 configures named MCP clients automatically. Choose Configure for Claude, Cursor, Codex, Grok CLI, Gemini Desktop, Antigravity, or DeepSeek Harness; JTS Terminal will determine the canonical endpoint, preserve unrelated settings, and request one macOS authorization only when required.",
+                    "JTS Terminal 2.0 会自动配置指定的 MCP 客户端。请为 Claude、Cursor、Codex、Grok CLI、Gemini Desktop、Antigravity 或 DeepSeek Harness 选择“配置”；JTS Terminal 会确定标准端点、保留无关设置，并仅在 macOS 必须授权时请求一次系统许可。"
                 ),
                 language: language,
                 style: .warning
@@ -1265,6 +1333,12 @@ enum MCPMenuActions {
             "JTS Terminal will add or update only the jts-terminal entry in \(preview.destinationURL.path). Other servers and settings stay as they are.",
             "JTS Terminal 只会在 \(preview.destinationURL.path) 中添加或更新 jts-terminal 条目，其他服务器和设置保持不变。"
         )
+        if preview.client.configurationEndpoint == .geminiDesktop {
+            details += language.localized(
+                " Antigravity 2.0 and Gemini Desktop share ~/.gemini/config/mcp_config.json using the same stdio entry. Any legacy HTTP URL or Authorization header on jts-terminal is removed automatically.",
+                " Antigravity 2.0 与 Gemini Desktop 共用 ~/.gemini/config/mcp_config.json 中的同一条 stdio 配置。jts-terminal 上残留的旧版 HTTP URL 或 Authorization 请求头会被自动清理。"
+            )
+        }
         if preview.configurationSnapshot.exists {
             details += language.localized(
                 " A copy of the current file is kept as \(backupName).",

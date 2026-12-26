@@ -40,6 +40,29 @@ public actor CompanionTransportClient {
     }
 
     public func connect(_ configuration: CompanionIPCOpen) async throws -> CompanionIPCState { try await open(configuration) }
+
+    /// Performs one bounded direct LAN enrollment poll inside the sandboxed XPC helper and tears down the helper connection.
+    public func enrollDirect(_ request: CompanionIPCDirectEnroll) async throws -> CompanionIPCDirectEnrollReply {
+        guard pending == nil else { throw CompanionClientError.busy }
+        let payload: Data
+        do { payload = try CompanionIPCCodec.encodePayload(request) }
+        catch { throw CompanionClientError.invalidRequest }
+        tearDown(.invalidated)
+        let active = UUID(); generation = active; connectionID = UUID()
+        defer { tearDown(.invalidated) }
+        do {
+            let next = try factory(); transport = next
+            try next.start { [weak self] error in Task { await self?.fail(error, generation: active) } }
+            let reply = try await exchange(.enrollDirect, payload: payload)
+            guard let bytes = reply.payload else { throw CompanionClientError.invalidReply }
+            return try CompanionIPCCodec.decodePayload(bytes, as: CompanionIPCDirectEnrollReply.self)
+        } catch {
+            let mapped = map(error)
+            fail(mapped, generation: active)
+            throw mapped
+        }
+    }
+
     public func open(_ configuration: CompanionIPCOpen) async throws -> CompanionIPCState {
         guard pending == nil else { throw CompanionClientError.busy }
         let payload: Data

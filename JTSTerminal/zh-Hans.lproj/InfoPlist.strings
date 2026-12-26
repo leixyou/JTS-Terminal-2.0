@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "JTS Terminal 仅连接你明确配置的 SSH 服务器、Windows/Mac 桌面和中转站，不会扫描或浏览局域网。用户启动的 SSH 隧道和屏幕共享回环桥仅监听回环地址或你明确配置的地址。";
+"NSHumanReadableCopyright" = "Copyright © 2026 JTS Terminal. 保留所有权利。";

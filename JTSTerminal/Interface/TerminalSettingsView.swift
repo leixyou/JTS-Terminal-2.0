@@ -54,43 +54,108 @@ enum TerminalAppearanceSettings {
 
 struct TerminalSettingsView: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage(TerminalAppearanceSettings.fontSizeKey) private var fontSize = TerminalAppearanceSettings.defaultFontSize
     @AppStorage(TerminalAppearanceSettings.colorSchemeKey) private var colorSchemeRawValue = TerminalColorScheme.dark.rawValue
 
-    var body: some View {
-        Form {
-            Section {
-                Picker(language.localized("Colors", "颜色"), selection: $colorSchemeRawValue) {
-                    ForEach(TerminalColorScheme.allCases) { scheme in
-                        Text(scheme.title(language: language))
-                            .tag(scheme.rawValue)
-                    }
-                }
-                .accessibilityIdentifier("settings-terminal-color-scheme-picker")
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
+    private var resolvedScheme: TerminalColorScheme { TerminalAppearanceSettings.colorScheme(rawValue: colorSchemeRawValue) }
+    private var previewDark: Bool { resolvedScheme.usesDarkColors(systemScheme: colorScheme) }
+    private var clampedSize: Double { TerminalAppearanceSettings.clampedFontSize(fontSize) }
 
-                LabeledContent(language.localized("Font size", "字号")) {
-                    Stepper(
-                        value: Binding(
-                            get: { TerminalAppearanceSettings.clampedFontSize(fontSize) },
-                            set: { fontSize = TerminalAppearanceSettings.clampedFontSize($0) }
-                        ),
-                        in: TerminalAppearanceSettings.fontSizeRange,
-                        step: 1
-                    ) {
-                        Text("\(Int(TerminalAppearanceSettings.clampedFontSize(fontSize))) pt")
-                            .monospacedDigit()
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                ObsidianCard(padding: 18) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ObsidianSectionHeader(title: language.localized("Terminal Appearance", "终端外观"))
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(language.localized("Colors", "配色"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(palette.primaryText)
+                                Text(language.localized("Applies immediately to all open and new terminals.", "立即应用于所有已打开和新打开的终端。"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.secondaryText)
+                            }
+                            Spacer()
+                            WorkspaceSegmentedControl(
+                                options: TerminalColorScheme.allCases,
+                                selection: Binding(
+                                    get: { resolvedScheme },
+                                    set: { colorSchemeRawValue = $0.rawValue }
+                                ),
+                                title: { $0.title(language: language) },
+                                accent: palette.humanAccent
+                            )
+                            .accessibilityIdentifier("settings-terminal-color-scheme-picker")
+                        }
+
+                        Rectangle().fill(palette.hairline).frame(height: 1)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(language.localized("Font size", "字号"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(palette.primaryText)
+                                Text(language.localized("10 pt – 24 pt monospaced font scale.", "10 pt – 24 pt 等宽字体缩放。"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.secondaryText)
+                            }
+                            Spacer()
+                            Stepper(
+                                value: Binding(
+                                    get: { clampedSize },
+                                    set: { fontSize = TerminalAppearanceSettings.clampedFontSize($0) }
+                                ),
+                                in: TerminalAppearanceSettings.fontSizeRange,
+                                step: 1
+                            ) {
+                                Text("\(Int(clampedSize)) pt")
+                                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(palette.primaryText)
+                                    .monospacedDigit()
+                            }
+                            .accessibilityIdentifier("settings-terminal-font-size-stepper")
+                        }
                     }
-                    .accessibilityIdentifier("settings-terminal-font-size-stepper")
                 }
-            } footer: {
-                Text(language.localized(
-                    "Applies to all open and new terminals.",
-                    "适用于所有已打开和新打开的终端。"
-                ))
+
+                // Live terminal preview canvas
+                ObsidianCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ObsidianSectionHeader(title: language.localized("Live Preview", "实时预览"))
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text("deploy@prod-hk-01")
+                                    .foregroundStyle(previewDark ? Color(hex: 0x34D399) : Color(hex: 0x059669))
+                                Text("~/app")
+                                    .foregroundStyle(previewDark ? Color(hex: 0x56CCF2) : Color(hex: 0x0284C7))
+                                Text("$ systemctl status jts-relay --no-pager")
+                                    .foregroundStyle(previewDark ? Color(hex: 0xF1F5F9) : Color(hex: 0x0F172A))
+                            }
+                            Text("● jts-relay.service - active (running) · 28 ms RTT")
+                                .foregroundStyle(previewDark ? Color(hex: 0x94A3B8) : Color(hex: 0x475569))
+                        }
+                        .font(.system(size: clampedSize, design: .monospaced))
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(previewDark ? Color(hex: 0x0B0D12) : Color.white)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 1)
+                        )
+                    }
+                }
             }
+            .padding(24)
+            .frame(maxWidth: 680, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .formStyle(.grouped)
-        .frame(width: 480)
-        .fixedSize(horizontal: false, vertical: true)
+        .background(palette.windowBackground)
     }
 }

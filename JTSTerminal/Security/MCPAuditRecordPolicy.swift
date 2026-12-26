@@ -18,6 +18,8 @@ nonisolated enum MCPAuditRecordPolicy {
             return "transfer"
         case "jts_open_terminal":
             return "session"
+        case "jts_sudo_exec":
+            return "elevation"
         default:
             return "automation"
         }

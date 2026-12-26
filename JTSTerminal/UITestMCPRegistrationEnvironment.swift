@@ -108,10 +108,12 @@ nonisolated enum UITestMCPRegistrationEnvironment {
             return "/tmp/jts-terminal-ui-fixtures/.claude.json"
         case .grokCLI:
             return "/tmp/jts-terminal-ui-fixtures/.grok/config.toml"
-        case .antigravity:
-            return "/tmp/jts-terminal-ui-fixtures/antigravity/mcp_config.json"
+        case .antigravity, .geminiDesktop:
+            return "/tmp/jts-terminal-ui-fixtures/.gemini/config/mcp_config.json"
         case .cursor:
             return "/tmp/jts-terminal-ui-fixtures/.cursor/mcp.json"
+        case .deepSeekHarness:
+            return "/tmp/jts-terminal-ui-fixtures/.dsh/profiles/desktop/jts-terminal-mcp.json"
         }
     }
 }

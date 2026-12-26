@@ -198,7 +198,11 @@ extension RemoteSession {
 
     var mcpPermissionPolicy: RemoteTargetPermissionPolicy {
         switch connectionType {
-        case .ssh: return .sshDefault
+        case .ssh:
+            guard mcpAllowSudo else { return .sshDefault }
+            var policy = RemoteTargetPermissionPolicy.sshDefault
+            policy.maximumCapabilities.insert(.elevation)
+            return policy
         case .localShell: return .localShellDefault
         case .macDesktop: return RemoteTargetPermissionPolicy(maximumCapabilities: [], controlLeaseCapabilities: [])
         case .rdp:

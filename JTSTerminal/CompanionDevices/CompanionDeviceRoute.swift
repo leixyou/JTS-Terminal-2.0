@@ -2,6 +2,7 @@
 import Foundation
 import Observation
 import JTSCompanionClient
+import JTSCompanionDevices
 import JTSCompanionIPC
 
 nonisolated protocol CompanionDeviceConnection: Sendable {
@@ -34,6 +35,7 @@ final class CompanionDeviceRoute {
     var maximumPayloadBytes = 0
     var maximumOutputChunkBytes = 0
     var hasRoute = false
+    var activeResolvedRoute: CompanionResolvedRoute?
     var jobs: [CompanionDeviceJob] = []
     @ObservationIgnored var connection: (any CompanionDeviceConnection)?
     @ObservationIgnored var generation = UUID()
@@ -53,7 +55,7 @@ final class CompanionDeviceRoute {
     func disconnect() {
         generation = UUID(); busy = false
         let old = connection; connection = nil
-        hasRoute = false; openedAt = nil; clearGrant()
+        hasRoute = false; activeResolvedRoute = nil; openedAt = nil; clearGrant()
         // Last remote receipts are historical observations. Closing a transport is not stop confirmation.
         for job in jobs { job.output = Data() }
         if let old { Task { await old.invalidate() } }

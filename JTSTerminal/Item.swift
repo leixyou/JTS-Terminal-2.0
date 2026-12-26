@@ -106,6 +106,9 @@ final class RemoteSession {
     var rdpProfileData: Data?
     var mcpEnabled: Bool = false
     var mcpAlwaysAllowTerminalControl: Bool = false
+    /// Optional storage keeps the SwiftData schema lightweight for existing
+    /// 2.0 stores. AI sudo is only effective for an enabled SSH profile.
+    var mcpAllowSudoRawValue: Bool?
     var mcpAlias: String = ""
     var mcpUpdatedAt: Date?
     var createdAt: Date
@@ -139,6 +142,7 @@ final class RemoteSession {
         self.rdpProfileData = nil
         self.mcpEnabled = false
         self.mcpAlwaysAllowTerminalControl = false
+        self.mcpAllowSudoRawValue = false
         self.mcpAlias = ""
         self.mcpUpdatedAt = nil
         self.createdAt = Date()
@@ -243,6 +247,22 @@ final class RemoteSession {
 
         let source = (name.nilIfBlank ?? host.nilIfBlank ?? connectionKey)
         return MCPAlias.normalized(source)
+    }
+
+    /// AI sudo is a separate, explicit high-risk scope. It is effective only
+    /// for an enabled SSH profile whose saved connection password will be
+    /// reused for the remote `sudo -S` exchange.
+    var mcpAllowSudo: Bool {
+        get {
+            (mcpAllowSudoRawValue ?? false)
+                && mcpEnabled
+                && connectionType == .ssh
+        }
+        set {
+            mcpAllowSudoRawValue = newValue
+                && mcpEnabled
+                && connectionType == .ssh
+        }
     }
 }
 
@@ -630,7 +650,7 @@ final class RemoteTransferTask {
 
     func refreshTransferredByteCountFromLocalFile() {
         guard direction == .download else { return }
-        let path = (localPath as NSString).expandingTildeInPath
+        let path = MCPClientHostEnvironment.expandingTilde(in: localPath)
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
               let fileSize = attributes[.size] as? NSNumber else {
             return
@@ -639,15 +659,17 @@ final class RemoteTransferTask {
     }
 
     static func securityScopedBookmark(for url: URL) -> Data? {
-        try? url.bookmarkData(
-            options: [.withSecurityScope],
+        let options: URL.BookmarkCreationOptions = AppSandboxRuntime.isSandboxed ? [.withSecurityScope] : []
+        return try? url.bookmarkData(
+            options: options,
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
     }
 
     func startAccessingLocalSecurityScopedResource() -> (() -> Void) {
-        guard let localSecurityScopedBookmark else {
+        guard AppSandboxRuntime.isSandboxed,
+              let localSecurityScopedBookmark else {
             return {}
         }
 

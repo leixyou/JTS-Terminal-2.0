@@ -29,7 +29,7 @@ extension CompanionDevicesModel {
         }
         for device in expected {
             try Task.checkCancellation()
-            let original = try await withRegistry { try await registry.openConfiguration(deviceID: device.id) }
+            let original = try await withRegistry { try await registry.openConfiguration(deviceID: device.id, overrideRoute: .relay) }
             guard original.relayURL == device.relayURL, original.peerSPKI == device.peerSPKI else {
                 throw CompanionDeviceError.storageConflict
             }

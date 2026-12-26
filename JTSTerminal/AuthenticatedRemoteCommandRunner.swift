@@ -53,6 +53,13 @@ nonisolated struct SSHSessionLaunchSnapshot: Equatable, Sendable {
         CredentialStore.account(username: username, host: host, port: port)
     }
 
+    /// A profile that names a private key is key-authenticated by
+    /// construction. It must not be blocked behind a password sheet just
+    /// because the vault holds no password for it.
+    var hasExplicitIdentityFile: Bool {
+        !identityFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var allowsSavedPasswordAutofill: Bool {
         InteractiveProcessSession.allowsSavedServerPasswordAutofill(
             jumpHost: jumpHost
@@ -92,6 +99,13 @@ struct SSHConnectionTestLaunchSnapshot: Sendable {
     let keyArguments: [String]
     let savedPasswordArguments: [String]
     let allowsSavedPasswordAutofill: Bool
+    /// Immutable copy of the frozen profile's `-i` decision. The coordinator
+    /// uses it to test the configured key directly instead of demanding a
+    /// password the profile never had.
+    let hasExplicitIdentityFile: Bool
+    /// Local, non-secret state of that key file, resolved before the first
+    /// suspension point so a later edit cannot change what is being tested.
+    let identityFileInspection: SSHIdentityFileInspection
     #if JTS_UI_TEST_SUPPORT
     let appReviewBrokerRequest: AppReviewSSHCredentialBrokerRequest?
     let appReviewBrokerConfigurationError: String?
@@ -117,6 +131,10 @@ struct SSHConnectionTestLaunchSnapshot: Sendable {
             remoteCommand: remoteCommand
         )
         allowsSavedPasswordAutofill = destination.allowsSavedPasswordAutofill
+        hasExplicitIdentityFile = destination.hasExplicitIdentityFile
+        identityFileInspection = SSHIdentityFileInspector.inspect(
+            storedPath: destination.identityFile
+        )
         #if JTS_UI_TEST_SUPPORT
         do {
             appReviewBrokerRequest = try UITestSSHSessionEnvironment.formalSmokeBrokerRequest(

@@ -35,6 +35,8 @@ TEST_FRAMEWORKS = {
 GET_TASK_ALLOW = "com.apple.security.get-task-allow"
 DEFAULT_FOLDER_ENTITLEMENTS = {
     "com.apple.security.files.downloads.read-write": True,
+}
+LEGACY_MEDIA_FOLDER_ENTITLEMENTS = {
     "com.apple.security.assets.pictures.read-write": True,
     "com.apple.security.assets.music.read-write": True,
     "com.apple.security.assets.movies.read-write": True,
@@ -132,14 +134,22 @@ class DebugRuntimeSigning:
             # Debug permission. Adding it does not change the app's container.
             if GET_TASK_ALLOW not in normalized:
                 normalized[GET_TASK_ALLOW] = True
-            # A cached app from before default-folder access is a valid input
+            # A cached app from before default-folder access or from before the
+            # Pictures/Music/Movies entitlements were removed is a valid input
             # to a new build. Only accept the exact prior permission set here;
             # finalization must still require every newly signed entitlement.
-            if allow_pre_default_folders and all(
-                expected.get(key) is True and key not in normalized
-                for key in DEFAULT_FOLDER_ENTITLEMENTS
-            ):
-                normalized.update(DEFAULT_FOLDER_ENTITLEMENTS)
+            if allow_pre_default_folders:
+                if all(
+                    expected.get(key) is True and key not in normalized
+                    for key in DEFAULT_FOLDER_ENTITLEMENTS
+                ):
+                    normalized.update(DEFAULT_FOLDER_ENTITLEMENTS)
+                if all(
+                    key not in expected and normalized.get(key) is True
+                    for key in LEGACY_MEDIA_FOLDER_ENTITLEMENTS
+                ):
+                    for key in LEGACY_MEDIA_FOLDER_ENTITLEMENTS:
+                        normalized.pop(key, None)
         elif GET_TASK_ALLOW in normalized:
             if normalized.pop(GET_TASK_ALLOW) is not True:
                 raise DebugRuntimeError(f"Unknown helper debug entitlement: {path}")
@@ -183,11 +193,19 @@ class DebugRuntimeSigning:
         return payloads
 
     def require_idle(self) -> None:
-        output = self.command("/bin/ps", "-ww", "-axo", "pid=,comm=").decode("utf-8", errors="replace")
+        output = self.command("/bin/ps", "-ww", "-axo", "pid=,args=").decode("utf-8", errors="replace")
+        prefix = str(self.app) + "/"
         for line in output.splitlines():
             fields = line.strip().split(None, 1)
-            if len(fields) == 2 and fields[1].startswith(str(self.app) + "/"):
-                raise DebugRuntimeError(f"Daily Debug product is still running (pid {fields[0]}).")
+            if len(fields) != 2 or not fields[1].startswith(prefix):
+                continue
+            # The MCP stdio bridge runs out of the same bundle but owns no
+            # window and holds no signed product open. build_and_run.sh already
+            # excludes it from the GUI set, so blocking on it here would make
+            # signing impossible whenever an AI client keeps a bridge alive.
+            if re.search(r"(?:^|\s)--mcp(?:\s|$)", fields[1]):
+                continue
+            raise DebugRuntimeError(f"Daily Debug product is still running (pid {fields[0]}).")
 
     def prepare_build(self) -> Path | None:
         """Quarantine a cached test host; normal build recreates just this app."""

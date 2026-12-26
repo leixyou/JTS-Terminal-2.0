@@ -20,6 +20,15 @@ struct TerminalWorkspaceOpenResult {
 struct TerminalWorkspaceNavigationRequest: Equatable {
     let id = UUID()
     let sessionID: PersistentIdentifier
+    let mode: AppWorkspaceMode
+
+    init(
+        sessionID: PersistentIdentifier,
+        mode: AppWorkspaceMode = .ai
+    ) {
+        self.sessionID = sessionID
+        self.mode = mode
+    }
 }
 
 @MainActor
@@ -183,7 +192,9 @@ final class TerminalWorkspaceState: ObservableObject {
 
     @Published private(set) var tabs: [Tab]
     @Published var selectedTabID: UUID?
+    @Published private(set) var runtimeStatusRevision: UInt64 = 0
     private var processSessions: [UUID: InteractiveProcessSession] = [:]
+    private var processStatusCancellables: [UUID: Set<AnyCancellable>] = [:]
     private var terminalSurfaces: [UUID: AnyObject] = [:]
 
     init(initialKind: Kind = .ssh) {
@@ -255,6 +266,30 @@ final class TerminalWorkspaceState: ObservableObject {
 
     var hasRunningProcesses: Bool {
         !runningProcessSummaries.isEmpty
+    }
+
+    var runningPaneCount: Int {
+        processSessions.values.reduce(into: 0) { count, session in
+            if session.isRunning {
+                count += 1
+            }
+        }
+    }
+
+    var hasBusyStructuredCommand: Bool {
+        processSessions.values.contains { $0.isStructuredCommandBusy }
+    }
+
+    var hasRecoveryRequired: Bool {
+        processSessions.values.contains { $0.requiresStructuredCommandRecovery }
+    }
+
+    func runningProcess(for paneID: UUID) -> InteractiveProcessSession? {
+        processSessions[paneID]
+    }
+
+    func existingProcessSession(for pane: Pane) -> InteractiveProcessSession? {
+        processSessions[pane.id]
     }
 
     func hasRunningProcesses(inTab id: UUID) -> Bool {
@@ -404,7 +439,40 @@ final class TerminalWorkspaceState: ObservableObject {
 
         let session = InteractiveProcessSession()
         processSessions[pane.id] = session
+        observeRuntimeStatus(of: session, paneID: pane.id)
         return session
+    }
+
+    private func observeRuntimeStatus(
+        of session: InteractiveProcessSession,
+        paneID: UUID
+    ) {
+        var cancellables: Set<AnyCancellable> = []
+        let notify: () -> Void = { [weak self] in
+            self?.runtimeStatusRevision &+= 1
+        }
+        session.$isRunning
+            .removeDuplicates()
+            .dropFirst()
+            .sink { _ in notify() }
+            .store(in: &cancellables)
+        session.$isStructuredCommandBusy
+            .removeDuplicates()
+            .dropFirst()
+            .sink { _ in notify() }
+            .store(in: &cancellables)
+        session.$isMCPControlEnabled
+            .removeDuplicates()
+            .dropFirst()
+            .sink { _ in notify() }
+            .store(in: &cancellables)
+        session.$structuredCommandRecovery
+            .map { $0?.id }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { _ in notify() }
+            .store(in: &cancellables)
+        processStatusCancellables[paneID] = cancellables
     }
 
     func stopProcess(for pane: Pane) {
@@ -614,9 +682,11 @@ final class TerminalWorkspaceState: ObservableObject {
     }
 
     private func releaseResources(for paneID: UUID) {
+        processStatusCancellables[paneID] = nil
         processSessions[paneID]?.stop()
         processSessions[paneID] = nil
         terminalSurfaces[paneID] = nil
+        runtimeStatusRevision &+= 1
     }
 
     private func paneTitle(tabIndex: Int, paneIndex: Int) -> String {
@@ -657,88 +727,221 @@ final class TerminalWorkspaceState: ObservableObject {
 @MainActor
 final class TerminalWorkspaceStore: ObservableObject {
     @Published private(set) var navigationRequest: TerminalWorkspaceNavigationRequest?
-    private var workspaces: [PersistentIdentifier: TerminalWorkspaceState] = [:]
+    @Published private(set) var runtimeStatusRevision: UInt64 = 0
+    /// Strictly isolated human interactive terminal workspaces.
+    /// Never exposed to MCP automation tools.
+    private var humanWorkspaces: [PersistentIdentifier: TerminalWorkspaceState] = [:]
+    /// Strictly isolated AI-owned terminal workspaces used by AI Mode and MCP tools.
+    private var aiWorkspaces: [PersistentIdentifier: TerminalWorkspaceState] = [:]
+    private var humanCancellables: [PersistentIdentifier: AnyCancellable] = [:]
+    private var aiCancellables: [PersistentIdentifier: AnyCancellable] = [:]
 
     func workspace(
         for sessionID: PersistentIdentifier,
         initialKind: TerminalWorkspaceState.Kind = .ssh
     ) -> TerminalWorkspaceState {
-        if let existing = workspaces[sessionID] {
+        humanWorkspace(for: sessionID, initialKind: initialKind)
+    }
+
+    func humanWorkspace(
+        for sessionID: PersistentIdentifier,
+        initialKind: TerminalWorkspaceState.Kind = .ssh
+    ) -> TerminalWorkspaceState {
+        if let existing = humanWorkspaces[sessionID] {
             return existing
         }
 
         let workspace = TerminalWorkspaceState(initialKind: initialKind)
-        workspaces[sessionID] = workspace
+        humanWorkspaces[sessionID] = workspace
+        humanCancellables[sessionID] = observe(workspace)
+        runtimeStatusRevision &+= 1
         return workspace
+    }
+
+    func aiWorkspace(
+        for sessionID: PersistentIdentifier,
+        initialKind: TerminalWorkspaceState.Kind = .ssh
+    ) -> TerminalWorkspaceState {
+        if let existing = aiWorkspaces[sessionID] {
+            return existing
+        }
+
+        let workspace = TerminalWorkspaceState(initialKind: initialKind)
+        aiWorkspaces[sessionID] = workspace
+        aiCancellables[sessionID] = observe(workspace)
+        runtimeStatusRevision &+= 1
+        return workspace
+    }
+
+    func existingHumanWorkspace(
+        for sessionID: PersistentIdentifier
+    ) -> TerminalWorkspaceState? {
+        humanWorkspaces[sessionID]
+    }
+
+    func existingAIWorkspace(
+        for sessionID: PersistentIdentifier
+    ) -> TerminalWorkspaceState? {
+        aiWorkspaces[sessionID]
     }
 
     @discardableResult
     func ensureTabIfEmpty(
         for sessionID: PersistentIdentifier,
-        kind: TerminalWorkspaceState.Kind = .ssh
+        kind: TerminalWorkspaceState.Kind = .ssh,
+        mode: AppWorkspaceMode = .human
     ) -> TerminalWorkspaceState {
-        let workspace = workspace(for: sessionID, initialKind: kind)
+        let workspace: TerminalWorkspaceState
+        switch mode {
+        case .human:
+            workspace = humanWorkspace(for: sessionID, initialKind: kind)
+        case .ai:
+            workspace = aiWorkspace(for: sessionID, initialKind: kind)
+        }
         workspace.ensureTabIfEmpty(kind: kind)
         return workspace
     }
 
     var runningProcessSummaries: [String] {
-        workspaces.values.flatMap(\.runningProcessSummaries)
+        let human = humanWorkspaces.values.flatMap(\.runningProcessSummaries)
+        let ai = aiWorkspaces.values.flatMap(\.runningProcessSummaries).map { "AI · \($0)" }
+        return human + ai
     }
 
     var hasRunningProcesses: Bool {
-        workspaces.values.contains(where: \.hasRunningProcesses)
+        humanWorkspaces.values.contains(where: \.hasRunningProcesses)
+            || aiWorkspaces.values.contains(where: \.hasRunningProcesses)
+    }
+
+    var totalRunningAITerminals: Int {
+        aiWorkspaces.values.reduce(into: 0) { count, workspace in
+            count += workspace.runningPaneCount
+        }
+    }
+
+    var hasActiveAIWork: Bool {
+        aiWorkspaces.values.contains { $0.hasRunningProcesses || $0.hasBusyStructuredCommand }
+    }
+
+    func hasRunningHumanProcesses(for sessionID: PersistentIdentifier) -> Bool {
+        humanWorkspaces[sessionID]?.hasRunningProcesses ?? false
+    }
+
+    func hasRunningAIProcesses(for sessionID: PersistentIdentifier) -> Bool {
+        aiWorkspaces[sessionID]?.hasRunningProcesses ?? false
+    }
+
+    func runningAITerminalCount(for sessionID: PersistentIdentifier) -> Int {
+        aiWorkspaces[sessionID]?.runningPaneCount ?? 0
+    }
+
+    func hasAIRecoveryRequired(for sessionID: PersistentIdentifier) -> Bool {
+        aiWorkspaces[sessionID]?.hasRecoveryRequired ?? false
     }
 
     func stopAllProcesses() {
-        for workspace in workspaces.values {
+        for workspace in humanWorkspaces.values {
             workspace.stopAllProcesses()
         }
+        for workspace in aiWorkspaces.values {
+            workspace.stopAllProcesses()
+        }
+        runtimeStatusRevision &+= 1
+    }
+
+    func stopAllAIProcesses() {
+        for workspace in aiWorkspaces.values {
+            workspace.revokeMCPControl()
+            workspace.stopAllProcesses()
+        }
+        runtimeStatusRevision &+= 1
     }
 
     func revokeAllMCPControl() {
-        for workspace in workspaces.values {
+        for workspace in aiWorkspaces.values {
             workspace.revokeMCPControl()
         }
+        for workspace in humanWorkspaces.values {
+            workspace.revokeMCPControl()
+        }
+        runtimeStatusRevision &+= 1
     }
 
     func removeWorkspace(for sessionID: PersistentIdentifier) {
-        guard let workspace = workspaces.removeValue(forKey: sessionID) else { return }
-        workspace.dispose()
+        var didRemove = false
+        if let workspace = humanWorkspaces.removeValue(forKey: sessionID) {
+            humanCancellables[sessionID] = nil
+            workspace.dispose()
+            didRemove = true
+        }
+        if let workspace = aiWorkspaces.removeValue(forKey: sessionID) {
+            aiCancellables[sessionID] = nil
+            workspace.dispose()
+            didRemove = true
+        }
+        if didRemove {
+            runtimeStatusRevision &+= 1
+        }
         if navigationRequest?.sessionID == sessionID {
             navigationRequest = nil
         }
     }
 
+    /// Opens or focuses an isolated AI-owned SSH terminal for MCP automation.
+    /// Never touches or injects into the user's Human Mode terminal workspace.
     @discardableResult
     func openSSHTerminal(for session: RemoteSession) -> TerminalWorkspaceOpenResult {
-        let workspace = workspace(for: session.persistentModelID, initialKind: .ssh)
+        let workspace = aiWorkspace(for: session.persistentModelID, initialKind: .ssh)
         let result = workspace.openSSHTerminal(for: session)
-        navigationRequest = TerminalWorkspaceNavigationRequest(sessionID: session.persistentModelID)
+        navigationRequest = TerminalWorkspaceNavigationRequest(
+            sessionID: session.persistentModelID,
+            mode: .ai
+        )
+        runtimeStatusRevision &+= 1
         return result
     }
 
+    /// Opens or focuses an isolated AI-owned terminal for MCP automation.
+    /// Never touches or injects into the user's Human Mode terminal workspace.
     @discardableResult
     func openPreferredTerminal(for session: RemoteSession) -> TerminalWorkspaceOpenResult? {
         guard let kind = TerminalWorkspaceState.Kind.preferredTerminalKind(for: session) else { return nil }
-        let workspace = workspace(for: session.persistentModelID, initialKind: kind)
+        let workspace = aiWorkspace(for: session.persistentModelID, initialKind: kind)
         guard let result = workspace.openPreferredTerminal(for: session) else { return nil }
-        navigationRequest = TerminalWorkspaceNavigationRequest(sessionID: session.persistentModelID)
+        navigationRequest = TerminalWorkspaceNavigationRequest(
+            sessionID: session.persistentModelID,
+            mode: .ai
+        )
+        runtimeStatusRevision &+= 1
         return result
     }
 
+    /// Only isolated AI-owned terminals are exposed to MCP tools.
+    /// Human interactive panes are strictly isolated and never returned here.
     func authorizedOpenTerminals(sessions: [RemoteSession]) -> [TerminalMCPAttachedTerminal] {
         sessions.flatMap { session in
-            guard let workspace = workspaces[session.persistentModelID] else {
+            guard let workspace = aiWorkspaces[session.persistentModelID] else {
                 return [TerminalMCPAttachedTerminal]()
             }
             return workspace.authorizedOpenTerminals(for: session)
         }
     }
 
+    /// Multi-Exec broadcasts strictly target Human interactive panes.
     func broadcastTargets(sessions: [RemoteSession]) -> [TerminalBroadcastTarget] {
         sessions.flatMap { session in
-            workspaces[session.persistentModelID]?.broadcastTargets(for: session) ?? []
+            humanWorkspaces[session.persistentModelID]?.broadcastTargets(for: session) ?? []
+        }
+    }
+
+    private func observe(_ workspace: TerminalWorkspaceState) -> AnyCancellable {
+        Publishers.Merge(
+            workspace.$tabs.map { _ in () },
+            workspace.$runtimeStatusRevision.map { _ in () }
+        )
+        .dropFirst()
+        .sink { [weak self] _ in
+            self?.runtimeStatusRevision &+= 1
         }
     }
 }

@@ -103,9 +103,88 @@ struct SSHConnectionTestCoordinatorTests {
         #expect(coordinator.status?.succeeded == true)
     }
 
-    @Test("Jump-host tests never read or auto-fill the destination password")
-    func jumpHostRequiresExplicitKeyRoute() async throws {
+    @Test("A usable -i key is tested directly instead of asking for a password")
+    func explicitIdentityFileSkipsPasswordPrompt() async throws {
+        let identityFile = try makeUsableIdentityFile()
         let recorder = InvocationRecorder()
+        let snapshot = makeSnapshot(identityFile: identityFile)
+        #expect(snapshot.hasExplicitIdentityFile)
+        #expect(snapshot.identityFileInspection.isReady)
+
+        let coordinator = SSHConnectionTestCoordinator(
+            credentialReader: { _ in nil },
+            commandExecutor: { invocation in await recorder.record(invocation) }
+        )
+        coordinator.begin(snapshot: snapshot, displayLabel: "ec2-user@ec2.example:22")
+        await waitForInvocation(recorder)
+        await waitUntil { !coordinator.isRunning }
+
+        let invocations = await recorder.snapshot()
+        #expect(invocations.count == 1, "the configured key must be the first and only attempt")
+        #expect(invocations.first?.arguments == snapshot.keyArguments)
+        #expect(invocations.first?.arguments.contains(identityFile) == true)
+        #expect(invocations.first?.environment == nil)
+        #expect(coordinator.pendingCredentialPrompt == nil)
+        #expect(coordinator.status?.succeeded == true)
+    }
+
+    @Test("A 0644 key is reported as a prompt reason, not as an ssh failure")
+    func unusableIdentityFileIsCheckedBeforeLaunch() async throws {
+        let identityFile = try makeUsableIdentityFile()
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o644],
+            ofItemAtPath: identityFile
+        )
+        let recorder = InvocationRecorder()
+        let snapshot = makeSnapshot(identityFile: identityFile)
+        #expect(snapshot.identityFileInspection.blocksKeyAuthentication)
+
+        let coordinator = SSHConnectionTestCoordinator(
+            credentialReader: { _ in nil },
+            commandExecutor: { invocation in await recorder.record(invocation) }
+        )
+        coordinator.begin(snapshot: snapshot, displayLabel: "ec2-user@ec2.example:22")
+        await waitUntil { coordinator.pendingCredentialPrompt != nil }
+
+        #expect(coordinator.pendingCredentialPrompt?.reason == .identityFileUnusable)
+        #expect(coordinator.pendingCredentialPrompt?.mode == .passwordOrKeyAgent)
+        let invocations = await recorder.snapshot()
+        #expect(invocations.isEmpty, "no handshake should be attempted for a key ssh will discard")
+        coordinator.cancel()
+    }
+
+    @Test("A rejected key keeps the request alive so a password remains possible")
+    func rejectedKeyFallsBackToPasswordPrompt() async throws {
+        let identityFile = try makeUsableIdentityFile()
+        let snapshot = makeSnapshot(identityFile: identityFile)
+        let failure = CommandResult(
+            command: "ssh -i \(identityFile) ec2-user@ec2.example true",
+            exitCode: 255,
+            standardOutput: "",
+            standardError: "ec2-user@ec2.example: Permission denied (publickey)."
+        )
+        let coordinator = SSHConnectionTestCoordinator(
+            credentialReader: { _ in nil },
+            commandExecutor: { _ in failure }
+        )
+        coordinator.begin(snapshot: snapshot, displayLabel: "ec2-user@ec2.example:22")
+        await waitUntil { coordinator.pendingCredentialPrompt != nil }
+
+        let prompt = try #require(coordinator.pendingCredentialPrompt)
+        #expect(prompt.reason == .keyFileAuthenticationFailed)
+        #expect(prompt.mode == .passwordOrKeyAgent)
+        #expect(coordinator.status?.standardError.contains("Permission denied") == true)
+        #expect(coordinator.isRunning)
+
+        // The fallback is one-shot: a manual key retry must not re-open the sheet.
+        coordinator.useKeyOrAgent(requestID: prompt.id)
+        await waitUntil { !coordinator.isRunning }
+        #expect(coordinator.pendingCredentialPrompt == nil)
+        #expect(coordinator.status?.exitCode == 255)
+    }
+
+    @Test("Jump-host tests never read or auto-fill the destination password")
+    func jumpHostRequiresExplicitKeyRoute() async throws {        let recorder = InvocationRecorder()
         let snapshot = makeSnapshot(jumpHost: "bastion.example")
         let coordinator = SSHConnectionTestCoordinator(
             credentialReader: { _ in throw TestError.vaultRead },
@@ -265,12 +344,16 @@ struct SSHConnectionTestCoordinatorTests {
         #expect(invocations.count == 1)
     }
 
-    private func makeSnapshot(jumpHost: String = "") -> SSHConnectionTestLaunchSnapshot {
+    private func makeSnapshot(
+        jumpHost: String = "",
+        identityFile: String = ""
+    ) -> SSHConnectionTestLaunchSnapshot {
         let session = RemoteSession(
             name: "Connection test",
             host: jumpHost.isEmpty ? "example.test" : "internal.example",
             username: "deploy",
             port: 22,
+            identityFile: identityFile,
             jumpHost: jumpHost
         )
         return SSHConnectionTestLaunchSnapshot(
@@ -278,6 +361,30 @@ struct SSHConnectionTestCoordinatorTests {
             remoteCommand: "printf connected",
             uiTestEnvironment: [:]
         )
+    }
+
+    /// Writes a 0600 file whose first bytes look like an OpenSSH private key.
+    /// The coordinator test never launches ssh, so the body is intentionally
+    /// not a real key; only the local format probe reads it.
+    private func makeUsableIdentityFile() throws -> String {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jts-identity-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        let url = directory.appendingPathComponent("aws-kp.pem")
+        let body = """
+        -----BEGIN OPENSSH PRIVATE KEY-----
+        not-a-real-key
+        -----END OPENSSH PRIVATE KEY-----
+        """
+        try body.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: url.path
+        )
+        return url.path
     }
 
     private func waitUntil(

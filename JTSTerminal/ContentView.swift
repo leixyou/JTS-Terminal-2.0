@@ -9,10 +9,8 @@ import AppKit
 import Combine
 import SwiftData
 import SwiftUI
-import UniformTypeIdentifiers
-#if canImport(SwiftTerm)
 import SwiftTerm
-#endif
+import UniformTypeIdentifiers
 
 private typealias Color = SwiftUI.Color
 
@@ -54,9 +52,11 @@ private struct AppIconMark: View {
 
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.colorScheme) private var colorScheme
     @Query(sort: \RemoteSession.updatedAt, order: .reverse) private var sessions: [RemoteSession]
     #if ENABLE_RDP_2
     @ObservedObject private var terminalWorkspaceStore = ApplicationWorkspaceRuntime.shared.terminals
+    @ObservedObject private var aiActivityStore = ApplicationWorkspaceRuntime.shared.aiActivity
     @ObservedObject private var terminalBroadcastCoordinator = ApplicationWorkspaceRuntime.shared.broadcasts
     @ObservedObject private var tunnelManagerStore = ApplicationWorkspaceRuntime.shared.tunnels
     @ObservedObject private var remoteFilesWorkspaceStore = ApplicationWorkspaceRuntime.shared.files
@@ -64,6 +64,7 @@ struct ContentView: View {
     @ObservedObject private var terminalMCPBridgeServer = ApplicationWorkspaceRuntime.shared.bridge
     #else
     @StateObject private var terminalWorkspaceStore = TerminalWorkspaceStore()
+    @StateObject private var aiActivityStore = AIActivityStore()
     @StateObject private var terminalBroadcastCoordinator = TerminalBroadcastCoordinator()
     @StateObject private var tunnelManagerStore = SSHTunnelManagerStore()
     @StateObject private var remoteFilesWorkspaceStore = RemoteFilesWorkspaceStore()
@@ -74,7 +75,11 @@ struct ContentView: View {
     @StateObject private var remoteClientGrantStore = RemoteClientGrantStore.shared
     @State private var selectedSessionID: PersistentIdentifier?
     @State private var selectedWorkspaceFeature: WorkspaceFeature = .command
+    @AppStorage(AppWorkspaceMode.storageKey) private var workspaceModeRawValue = AppWorkspaceMode.human.rawValue
+    @State private var isSidebarVisible = true
+    @State private var isWindowFullScreen = false
     @State private var sidebarSearchText = ""
+    @State private var aiSidebarSearchText = ""
     @State private var detachedDraftPropertiesSessionID: PersistentIdentifier?
     @State private var transientNewSessionID: PersistentIdentifier?
     @State private var serverPropertiesWindow: NSWindow?
@@ -93,6 +98,25 @@ struct ContentView: View {
 
     private var appLanguage: AppLanguage {
         AppLanguage.resolved(from: appLanguageRawValue)
+    }
+
+    private var palette: WorkspacePalette {
+        WorkspacePalette(colorScheme: colorScheme)
+    }
+
+    private var workspaceMode: AppWorkspaceMode {
+        AppWorkspaceMode(rawValue: workspaceModeRawValue) ?? .human
+    }
+
+    private var workspaceModeBinding: Binding<AppWorkspaceMode> {
+        Binding(
+            get: { workspaceMode },
+            set: { workspaceModeRawValue = $0.rawValue }
+        )
+    }
+
+    private var hasActiveAIWork: Bool {
+        terminalWorkspaceStore.hasActiveAIWork || aiActivityStore.runningCount > 0
     }
 
     private var windowTitle: String {
@@ -135,94 +159,106 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            ServerSidebar(
-                sessions: sessions,
-                selectedSessionID: $selectedSessionID,
-                searchText: $sidebarSearchText,
-                addSession: addSession,
-                addGroup: requestNewGroup,
-                deleteSessions: deleteSessions,
-                selectSession: selectSessionFromSidebar,
-                openProperties: { session in
-                    showProperties(for: session, selectInMainWindow: false)
-                },
-                openSession: openTerminalFromSidebar
-            )
-        } detail: {
-            Group {
-                if let selectedSession {
-                    RemoteWorkspace(
-                        session: selectedSession,
-                        sessions: sessions,
-                        selectedFeature: $selectedWorkspaceFeature,
-                        terminalWorkspaceStore: terminalWorkspaceStore,
-                        terminalBroadcastCoordinator: terminalBroadcastCoordinator,
-                        tunnelManagerStore: tunnelManagerStore,
-                        remoteFilesWorkspaceStore: remoteFilesWorkspaceStore,
-                        transferQueueManager: transferQueueManager,
-                        rdpDesktopRuntimeStore: rdpDesktopRuntimeStore,
-                        openServerProperties: {
-                            showProperties(for: selectedSession)
+        VStack(spacing: 0) {
+            unifiedTopBar
+                .zIndex(2)
+
+            Rectangle()
+                .fill(
+                    workspaceMode == .ai
+                        ? palette.aiBarAccent.opacity(0.42)
+                        : palette.hairline
+                )
+                .frame(height: 1)
+
+            HStack(spacing: 0) {
+                if isSidebarVisible {
+                    Group {
+                        switch workspaceMode {
+                        case .human:
+                            ServerSidebar(
+                                sessions: sessions,
+                                selectedSessionID: $selectedSessionID,
+                                searchText: $sidebarSearchText,
+                                terminalWorkspaceStore: terminalWorkspaceStore,
+                                addSession: addSession,
+                                addGroup: requestNewGroup,
+                                deleteSessions: deleteSessions,
+                                selectSession: selectSessionFromSidebar,
+                                openProperties: { session in
+                                    showProperties(for: session, selectInMainWindow: false)
+                                },
+                                openSession: openTerminalFromSidebar
+                            )
+                        case .ai:
+                            AITargetSidebar(
+                                sessions: sessions,
+                                selectedSessionID: $selectedSessionID,
+                                searchText: $aiSidebarSearchText,
+                                terminalWorkspaceStore: terminalWorkspaceStore,
+                                aiActivityStore: aiActivityStore,
+                                terminalMCPBridgeServer: terminalMCPBridgeServer,
+                                selectSession: selectSessionFromSidebar,
+                                openProperties: { session in
+                                    showProperties(for: session, selectInMainWindow: false)
+                                }
+                            )
                         }
-                    )
-                    .id(selectedSession.persistentModelID)
-                } else {
-                    EmptyWorkspace(addSession: addSession)
+                    }
+                    .frame(width: 248)
+
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(width: 1)
                 }
+
+                Group {
+                    if let selectedSession {
+                        switch workspaceMode {
+                        case .human:
+                            RemoteWorkspace(
+                                session: selectedSession,
+                                sessions: sessions,
+                                selectedFeature: $selectedWorkspaceFeature,
+                                terminalWorkspaceStore: terminalWorkspaceStore,
+                                terminalBroadcastCoordinator: terminalBroadcastCoordinator,
+                                tunnelManagerStore: tunnelManagerStore,
+                                remoteFilesWorkspaceStore: remoteFilesWorkspaceStore,
+                                transferQueueManager: transferQueueManager,
+                                rdpDesktopRuntimeStore: rdpDesktopRuntimeStore,
+                                openServerProperties: {
+                                    showProperties(for: selectedSession)
+                                },
+                                openLocalSSH: openOrCreateLocalSSHSession
+                            )
+                            .id(selectedSession.persistentModelID)
+                        case .ai:
+                            AIMainStageView(
+                                session: selectedSession,
+                                terminalWorkspaceStore: terminalWorkspaceStore,
+                                aiActivityStore: aiActivityStore,
+                                rdpDesktopRuntimeStore: rdpDesktopRuntimeStore,
+                                openServerProperties: {
+                                    showProperties(for: selectedSession)
+                                },
+                                openHumanTerminal: {
+                                    openHumanWorkspace(for: selectedSession)
+                                }
+                            )
+                            .id(selectedSession.persistentModelID)
+                        }
+                    } else {
+                        EmptyWorkspace(addSession: addSession)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .navigationSplitViewColumnWidth(min: 0, ideal: 1_040)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationTitle(windowTitle)
-        .navigationSubtitle(windowSubtitle)
-        .navigationSplitViewStyle(.balanced)
+        .background(palette.windowBackground)
+        .ignoresSafeArea(.container, edges: .top)
         .environment(\.appLanguage, appLanguage)
         .environment(\.locale, Locale(identifier: appLanguage.localeIdentifier))
-        .toolbar {
-            if let selectedSession {
-                ToolbarItem(placement: .principal) {
-                    WorkspaceFeaturePicker(
-                        selection: $selectedWorkspaceFeature,
-                        connectionType: selectedSession.connectionType,
-                        language: appLanguage
-                    )
-                }
-            }
-
-            ToolbarItemGroup(placement: .primaryAction) {
-                #if ENABLE_RDP_2
-                if let selectedSession,
-                   RemoteGrantManagementEntryPolicy.isVisible(
-                       for: selectedSession.connectionType,
-                       mcpEnabled: selectedSession.mcpEnabled
-                   ) {
-                    RemoteGrantManagementButton(
-                        session: selectedSession,
-                        language: appLanguage
-                    ) {
-                        if selectedSession.connectionType == .rdp {
-                            rdpDesktopRuntimeStore.takeManualControl(
-                                targetID: selectedSession.targetID
-                            )
-                        } else {
-                            terminalWorkspaceStore.revokeAllMCPControl()
-                        }
-                    }
-                }
-                #endif
-
-                Button {
-                    if let selectedSession {
-                        showProperties(for: selectedSession)
-                    }
-                } label: {
-                    Label(appLanguage.localized("Server Properties", "服务器属性"), systemImage: "info.circle")
-                }
-                .help(appLanguage.localized("Server Properties", "服务器属性"))
-                .disabled(selectedSession == nil)
-                .accessibilityIdentifier("toolbar-server-properties-button")
-            }
-        }
         .focusedSceneValue(\.jtsTerminalCommandHandlers, commandHandlers)
         .task {
             #if JTS_UI_TEST_SUPPORT
@@ -241,9 +277,11 @@ struct ContentView: View {
             terminalWorkspaceStore.revokeAllMCPControl()
             #endif
             syncTerminalMCPBridgeServer()
+            RemoteSecurityStoreWatcher.shared.acquire()
             showWelcomeGuideIfNeeded()
         }
         .onDisappear {
+            RemoteSecurityStoreWatcher.shared.release()
             #if !ENABLE_RDP_2
             terminalWorkspaceStore.revokeAllMCPControl()
             rdpDesktopRuntimeStore.stopAllImmediately()
@@ -251,15 +289,20 @@ struct ContentView: View {
             #endif
         }
         .onReceive(terminalWorkspaceStore.$navigationRequest.compactMap(\.self)) { request in
-            selectedSessionID = request.sessionID
-            selectedWorkspaceFeature = .command
+            switch request.mode {
+            case .human:
+                workspaceModeRawValue = AppWorkspaceMode.human.rawValue
+                selectedSessionID = request.sessionID
+                selectedWorkspaceFeature = .command
+            case .ai:
+                // Never interrupt an active Human Mode session when AI opens an isolated shell.
+                if workspaceMode == .ai {
+                    selectedSessionID = request.sessionID
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jtsRDPDesktopRequested)) { notification in
             navigateToRDPDesktop(from: notification)
-        }
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            remoteClientGrantStore.reloadFromDiskIfChanged()
-            RemoteCapabilityAuditStore.shared.reloadFromDiskIfChanged()
         }
         .onChange(of: sessions.map(\.persistentModelID)) { _, _ in
             reconcileSelectedSessionIfNeeded()
@@ -276,7 +319,11 @@ struct ContentView: View {
         .onChange(of: isTerminalMCPBridgeEnabled) { _, _ in
             syncTerminalMCPBridgeServer()
         }
-        .background(MainWindowGuard())
+        .background(
+            MainWindowGuard(onFullScreenChanged: { isFullScreen in
+                isWindowFullScreen = isFullScreen
+            })
+        )
         .alert(
             persistenceNotice?.localizedTitle(language: appLanguage)
                 ?? appLanguage.localized("Data store notice", "数据存储提示"),
@@ -335,6 +382,237 @@ struct ContentView: View {
         }
     }
 
+    private var unifiedTopBar: some View {
+        ZStack {
+            WindowDragArea()
+
+            HStack(spacing: 12) {
+                // Traffic-light safe inset + sidebar toggle + Human/AI dual-mode switcher
+                HStack(spacing: 10) {
+                    Spacer()
+                        .frame(width: isWindowFullScreen ? 8 : 74)
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isSidebarVisible.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.secondaryText)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(appLanguage.localized("Toggle Sidebar", "显示/隐藏边栏"))
+                    .accessibilityLabel(appLanguage.localized("Toggle Sidebar", "显示/隐藏边栏"))
+                    .accessibilityIdentifier("toolbar-sidebar-toggle-button")
+
+                    ModeSwitcherPill(
+                        mode: workspaceModeBinding,
+                        hasActiveAIWork: hasActiveAIWork,
+                        runningAICount: terminalWorkspaceStore.totalRunningAITerminals
+                    )
+                }
+
+                // Mode-specific center context and right actions
+                switch workspaceMode {
+                case .human:
+                    humanTopBarContent
+                case .ai:
+                    aiTopBarContent
+                }
+            }
+            .padding(.trailing, 14)
+        }
+        .frame(height: 42)
+        .background(palette.topBarBackground)
+    }
+
+    private var humanTopBarContent: some View {
+        HStack(spacing: 12) {
+            if selectedSession != nil {
+                Text(windowTitle)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 4)
+            }
+
+            Spacer(minLength: 8)
+
+            if let selectedSession {
+                WorkspaceFeaturePicker(
+                    selection: $selectedWorkspaceFeature,
+                    connectionType: selectedSession.connectionType,
+                    language: appLanguage
+                )
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                #if ENABLE_RDP_2
+                if let selectedSession, selectedSession.connectionType == .rdp {
+                    RemoteGrantManagementButton(
+                        session: selectedSession,
+                        language: appLanguage
+                    ) {
+                        rdpDesktopRuntimeStore.takeManualControl(
+                            targetID: selectedSession.targetID
+                        )
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                }
+                #endif
+
+                Button {
+                    if let selectedSession {
+                        showProperties(for: selectedSession)
+                    }
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                .help(appLanguage.localized("Server Properties", "服务器属性"))
+                .accessibilityLabel(appLanguage.localized("Server Properties", "服务器属性"))
+                .disabled(selectedSession == nil)
+                .accessibilityIdentifier("toolbar-server-properties-button")
+
+                SettingsLink {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                .help(appLanguage.localized("Settings", "设置"))
+                .accessibilityLabel(appLanguage.localized("Settings", "设置"))
+                .accessibilityIdentifier("toolbar-settings-button")
+            }
+        }
+    }
+
+    private var aiTopBarContent: some View {
+        HStack(spacing: 12) {
+            if let selectedSession {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(windowTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+
+                    HStack(spacing: 8) {
+                        Text("@\(selectedSession.effectiveMCPAlias)")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(palette.secondaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(palette.buttonSurface)
+                            )
+
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(terminalMCPBridgeServer.isRunning ? palette.emeraldDot : palette.mutedText)
+                                .frame(width: 6, height: 6)
+                            Text(
+                                terminalMCPBridgeServer.isRunning
+                                    ? appLanguage.localized("Bridge Ready", "Bridge 就绪")
+                                    : appLanguage.localized("Bridge Off", "Bridge 未运行")
+                            )
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(
+                                terminalMCPBridgeServer.isRunning ? palette.emerald : palette.mutedText
+                            )
+                        }
+                    }
+                }
+                .padding(.leading, 4)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                #if ENABLE_RDP_2
+                if let selectedSession {
+                    RemoteGrantManagementButton(
+                        session: selectedSession,
+                        language: appLanguage
+                    ) {
+                        pauseAIAutomation(for: selectedSession)
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                }
+                #endif
+
+                if let selectedSession {
+                    Button {
+                        openHumanWorkspace(for: selectedSession)
+                    } label: {
+                        Label(
+                            appLanguage.localized("Open Human PTY", "打开人工终端"),
+                            systemImage: "terminal"
+                        )
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                    .help(appLanguage.localized(
+                        "Switch to Human Mode and open an independent human terminal for this server.",
+                        "切换到人工模式并为此服务器打开独立的人工终端。"
+                    ))
+                    .accessibilityIdentifier("ai-open-human-terminal-button")
+
+                    Button {
+                        pauseAIAutomation(for: selectedSession)
+                    } label: {
+                        Label(
+                            appLanguage.localized("Pause AI", "暂停 AI"),
+                            systemImage: "pause.fill"
+                        )
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .danger, compact: true))
+                    .help(appLanguage.localized(
+                        "Immediately revoke temporary AI control and stop active isolated AI terminals.",
+                        "立即撤销临时 AI 控制并停止当前活动的隔离 AI 终端。"
+                    ))
+                    .accessibilityIdentifier("ai-pause-all-button")
+                }
+
+                Button {
+                    if let selectedSession {
+                        showProperties(for: selectedSession)
+                    }
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                .help(appLanguage.localized("Server Properties", "服务器属性"))
+                .accessibilityLabel(appLanguage.localized("Server Properties", "服务器属性"))
+                .disabled(selectedSession == nil)
+                .accessibilityIdentifier("toolbar-server-properties-button")
+            }
+        }
+    }
+
+    private func openHumanWorkspace(for session: RemoteSession) {
+        workspaceModeRawValue = AppWorkspaceMode.human.rawValue
+        openInteractive(for: session)
+    }
+
+    private func pauseAIAutomation(for session: RemoteSession) {
+        #if ENABLE_RDP_2
+        if session.connectionType == .rdp {
+            rdpDesktopRuntimeStore.takeManualControl(targetID: session.targetID)
+        }
+        #endif
+        terminalWorkspaceStore.stopAllAIProcesses()
+    }
+
     private var commandHandlers: JTSTerminalCommandHandlers {
         JTSTerminalCommandHandlers(
             newServer: addSession,
@@ -348,16 +626,26 @@ struct ContentView: View {
                     openInteractive(for: selectedSession)
                 }
             },
+            showHumanMode: {
+                workspaceModeRawValue = AppWorkspaceMode.human.rawValue
+            },
+            showAIMode: {
+                workspaceModeRawValue = AppWorkspaceMode.ai.rawValue
+            },
             showDesktop: {
+                workspaceModeRawValue = AppWorkspaceMode.human.rawValue
                 selectWorkspaceFeature(.desktop)
             },
             showTerminal: {
+                workspaceModeRawValue = AppWorkspaceMode.human.rawValue
                 selectWorkspaceFeature(.command)
             },
             showFiles: {
+                workspaceModeRawValue = AppWorkspaceMode.human.rawValue
                 selectWorkspaceFeature(.files)
             },
             showTunnels: {
+                workspaceModeRawValue = AppWorkspaceMode.human.rawValue
                 selectWorkspaceFeature(.tunnels)
             },
             importServers: importServers,
@@ -448,7 +736,8 @@ struct ContentView: View {
         if TerminalMCPBridgeLaunchPolicy.shouldAutoStart(isUserEnabled: isTerminalMCPBridgeEnabled) {
             terminalMCPBridgeServer.start(
                 terminalWorkspaceStore: terminalWorkspaceStore,
-                modelContext: modelContext
+                modelContext: modelContext,
+                aiActivityStore: aiActivityStore
             )
         } else {
             terminalMCPBridgeServer.stop()
@@ -590,6 +879,19 @@ struct ContentView: View {
             for: session.persistentModelID,
             kind: kind
         )
+    }
+
+    private func openOrCreateLocalSSHSession() {
+        let target: RemoteSession
+        if let existing = LocalMacSSHGuide.existingLocalSSHSession(in: sessions) {
+            target = existing
+        } else {
+            let created = LocalMacSSHGuide.makeLocalSSHSession(language: appLanguage)
+            modelContext.insert(created)
+            try? modelContext.save()
+            target = created
+        }
+        openInteractive(for: target)
     }
 
     private func selectSessionFromSidebar(_ session: RemoteSession) {
@@ -1036,51 +1338,62 @@ struct WelcomeGuideItem: Identifiable, Equatable {
 
 private struct WelcomeGuideSheet: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     let onClose: () -> Void
     let onAddServer: () -> Void
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 14) {
-                AppIconMark(size: 48)
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
-                VStack(alignment: .leading, spacing: 4) {
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                AppIconMark(size: 46)
+
+                VStack(alignment: .leading, spacing: 3) {
                     Text(language.localized("Welcome to JTS Terminal", "欢迎使用 JTS Terminal"))
-                        .font(.title2.weight(.semibold))
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(palette.primaryText)
                     Text(language.localized(
-                        "Set up SSH, Local Shell, or Windows RDP and use only the workspaces supported by that connection.",
-                        "设置 SSH、本地 Shell 或 Windows RDP，并使用该连接支持的工作区。"
+                        "Set up SSH, Local Shell, Windows Desktop, or Mac Desktop and use only the workspaces supported by that connection.",
+                        "设置 SSH、本地 Shell、Windows 桌面或 Mac 桌面，并使用该连接支持的工作区。"
                     ))
-                        .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.secondaryText)
                 }
 
                 Spacer()
             }
+            .padding(20)
+            .background(palette.topBarBackground)
 
-            Divider()
+            Rectangle().fill(palette.hairline).frame(height: 1)
 
-            VStack(alignment: .leading, spacing: 12) {
-                Text(language.localized("Daily Use", "日常使用"))
-                    .font(.headline)
-                ForEach(WelcomeGuideItem.primarySteps(language: language)) { item in
-                    WelcomeGuideRow(item: item)
+            VStack(alignment: .leading, spacing: 14) {
+                ObsidianCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ObsidianSectionHeader(title: language.localized("Daily Use", "日常使用"))
+                        ForEach(WelcomeGuideItem.primarySteps(language: language)) { item in
+                            WelcomeGuideRow(item: item)
+                        }
+                    }
+                }
+
+                ObsidianCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ObsidianSectionHeader(title: language.localized("MCP Access", "MCP 接入"))
+                        ForEach(WelcomeGuideItem.mcpSteps(language: language)) { item in
+                            WelcomeGuideRow(item: item)
+                        }
+                    }
                 }
             }
+            .padding(20)
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 12) {
-                Text(language.localized("MCP Access", "MCP 接入"))
-                    .font(.headline)
-                ForEach(WelcomeGuideItem.mcpSteps(language: language)) { item in
-                    WelcomeGuideRow(item: item)
-                }
-            }
-
-            HStack {
+            ObsidianFooterBar {
                 Button(language.localized("Later", "稍后")) {
                     onClose()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral))
                 .keyboardShortcut(.cancelAction)
 
                 Spacer()
@@ -1088,33 +1401,36 @@ private struct WelcomeGuideSheet: View {
                 Button(language.localized("Add First Server", "添加第一台服务器")) {
                     onAddServer()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
                 .keyboardShortcut(.defaultAction)
             }
-            .padding(.top, 4)
         }
-        .padding(24)
+        .background(palette.windowBackground)
         .frame(width: 660)
     }
 }
 
 private struct WelcomeGuideRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     let item: WelcomeGuideItem
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: item.symbol)
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(palette.humanAccent)
                 .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
                 Text(item.message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1286,25 +1602,34 @@ enum MainWindowSizePolicy {
 }
 
 private struct MainWindowGuard: NSViewRepresentable {
+    var onFullScreenChanged: (Bool) -> Void = { _ in }
+
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onFullScreenChanged: onFullScreenChanged)
     }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
+        context.coordinator.onFullScreenChanged = onFullScreenChanged
         context.coordinator.attachWhenReady(from: view)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onFullScreenChanged = onFullScreenChanged
         context.coordinator.attachWhenReady(from: nsView)
     }
 
     @MainActor
     final class Coordinator: NSObject, NSWindowDelegate {
+        var onFullScreenChanged: (Bool) -> Void
         private weak var window: NSWindow?
         private var isClosingAfterConfirmation = false
         private var isInFullScreenTransition = false
+
+        init(onFullScreenChanged: @escaping (Bool) -> Void) {
+            self.onFullScreenChanged = onFullScreenChanged
+        }
 
         func attachWhenReady(from view: NSView) {
             guard let window = view.window else {
@@ -1320,6 +1645,7 @@ private struct MainWindowGuard: NSViewRepresentable {
             window.delegate = self
             MainWindowLifecycle.configure(window)
             MainWindowSizePolicy.apply(to: window)
+            onFullScreenChanged(window.styleMask.contains(.fullScreen))
             DispatchQueue.main.async {
                 if !JTSBackgroundLaunchPolicy.isBackgroundLaunch { MainWindowLifecycle.ensureMainWindowVisible() }
             }
@@ -1365,18 +1691,21 @@ private struct MainWindowGuard: NSViewRepresentable {
 
         func windowWillEnterFullScreen(_ notification: Notification) {
             isInFullScreenTransition = true
+            onFullScreenChanged(true)
             guard let window = notification.object as? NSWindow else { return }
             MainWindowLifecycle.fullScreenTransitionWillBegin(for: window)
         }
 
         func windowDidEnterFullScreen(_ notification: Notification) {
             isInFullScreenTransition = false
+            onFullScreenChanged(true)
             guard let window = notification.object as? NSWindow else { return }
             MainWindowLifecycle.fullScreenTransitionDidEnd(for: window)
         }
 
         func windowDidFailToEnterFullScreen(_ window: NSWindow) {
             isInFullScreenTransition = false
+            onFullScreenChanged(false)
             MainWindowLifecycle.fullScreenTransitionDidFail(for: window)
         }
 
@@ -1388,6 +1717,7 @@ private struct MainWindowGuard: NSViewRepresentable {
 
         func windowDidExitFullScreen(_ notification: Notification) {
             isInFullScreenTransition = false
+            onFullScreenChanged(false)
             guard let window = notification.object as? NSWindow else { return }
             MainWindowLifecycle.fullScreenTransitionDidEnd(for: window)
             MainWindowSizePolicy.snapToFixedFrameIfNeeded(window)
@@ -1543,15 +1873,11 @@ private struct WorkspaceFeaturePicker: View {
     var body: some View {
         let features = WorkspaceFeature.available(for: connectionType)
         if features.count > 1 {
-            Picker(language.localized("Workspace", "工作区"), selection: resolvedSelection) {
-                ForEach(features) { feature in
-                    Text(feature.title(language: language))
-                        .tag(feature)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
+            WorkspaceSegmentedControl(
+                options: features,
+                selection: resolvedSelection,
+                title: { $0.title(language: language) }
+            )
             .accessibilityIdentifier("workspace-feature-toolbar-picker")
         }
     }
@@ -1619,6 +1945,7 @@ private struct RemoteWorkspace: View {
     @ObservedObject var transferQueueManager: RemoteTransferQueueManager
     @ObservedObject var rdpDesktopRuntimeStore: RDPDesktopRuntimeStore
     let openServerProperties: () -> Void
+    let openLocalSSH: () -> Void
 
     var body: some View {
         selectedFeatureContainer
@@ -1666,7 +1993,7 @@ private struct RemoteWorkspace: View {
                     #endif
                 } else if session.connectionType == .rdp {
                     #if ENABLE_RDP_2
-                    RDPDesktopLauncher(target: session, openProperties: openServerProperties)
+                    WindowsDesktopIntegratedPanel(target: session, openProperties: openServerProperties)
                     #else
                     RDPDesktopFeatureContainer {
                         RDPDesktopWorkspace(
@@ -1696,14 +2023,15 @@ private struct RemoteWorkspace: View {
                             ? language.localized("Interactive SSH", "交互式 SSH")
                             : language.localized("Local Shell", "本地 Shell"),
                         initialKind: initialKind,
-                        terminalWorkspace: terminalWorkspaceStore.workspace(
+                        terminalWorkspace: terminalWorkspaceStore.humanWorkspace(
                             for: session.persistentModelID,
                             initialKind: initialKind
                         ),
                         sessions: sessions,
                         terminalWorkspaceStore: terminalWorkspaceStore,
                         terminalBroadcastCoordinator: terminalBroadcastCoordinator,
-                        autoStart: shouldAutoStartSSH(for: session)
+                        autoStart: shouldAutoStartSSH(for: session),
+                        openLocalSSH: openLocalSSH
                     )
                 } else {
                     ConfigureServerPrompt(openServerProperties: openServerProperties)
@@ -1861,6 +2189,7 @@ private struct ServerPropertiesDraft: Equatable {
     var rdpPermissionPolicy: RemoteTargetPermissionPolicy
     var mcpEnabled: Bool
     var mcpAlwaysAllowTerminalControl: Bool
+    var mcpAllowSudo: Bool
     var mcpAlias: String
 
     init(session: RemoteSession) {
@@ -1886,6 +2215,7 @@ private struct ServerPropertiesDraft: Equatable {
         rdpPermissionPolicy = rdpProfile.permissionPolicy
         mcpEnabled = session.mcpEnabled
         mcpAlwaysAllowTerminalControl = session.mcpAlwaysAllowTerminalControl
+        mcpAllowSudo = session.mcpAllowSudo
         mcpAlias = session.mcpAlias
     }
 
@@ -1973,12 +2303,15 @@ private struct ServerPropertiesDraft: Equatable {
         session.rdpProfileData = try? RDPConnectionProfileCodec.encode(rdpProfile)
         let previousMCPEnabled = session.mcpEnabled
         let previousMCPAlwaysAllowTerminalControl = session.mcpAlwaysAllowTerminalControl
+        let previousMCPAllowSudo = session.mcpAllowSudo
         let previousMCPAlias = session.mcpAlias
         session.mcpEnabled = connectionType == .macDesktop ? false : mcpEnabled
         session.mcpAlwaysAllowTerminalControl = connectionType != .rdp && session.mcpEnabled && mcpAlwaysAllowTerminalControl
+        session.mcpAllowSudo = connectionType == .ssh && session.mcpEnabled && mcpAllowSudo
         session.mcpAlias = mcpAlias
         if previousMCPEnabled != session.mcpEnabled ||
             previousMCPAlwaysAllowTerminalControl != session.mcpAlwaysAllowTerminalControl ||
+            previousMCPAllowSudo != session.mcpAllowSudo ||
             previousRDPPersistentMCPControlEnabled !=
                 session.rdpProfile.persistentMCPControlEnabled ||
             previousMCPAlias != session.mcpAlias {
@@ -1991,6 +2324,138 @@ private struct ServerPropertiesDraft: Equatable {
         }
         #endif
         session.updatedAt = Date()
+    }
+}
+
+private struct SudoPasswordControl: View {
+    let sshAccount: String
+    @Environment(\.appLanguage) private var language
+    @State private var password = ""
+    @State private var hasSavedPassword = false
+    @State private var status: String?
+    @State private var isBusy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                SecureField(
+                    language.localized("Separate sudo password", "单独的 sudo 密码"),
+                    text: $password
+                )
+                .textFieldStyle(.roundedBorder)
+                .privacySensitive()
+                .accessibilityIdentifier("session-mcp-sudo-password-field")
+
+                Button(language.localized("Save", "保存")) {
+                    save()
+                }
+                .disabled(password.isEmpty || isBusy)
+                .accessibilityIdentifier("session-mcp-sudo-password-save")
+
+                if hasSavedPassword {
+                    Button(
+                        language.localized("Remove", "移除"),
+                        role: .destructive
+                    ) {
+                        remove()
+                    }
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("session-mcp-sudo-password-remove")
+                }
+            }
+
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(hasSavedPassword ? Color.secondary : Color.orange)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let status {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task(id: sshAccount) {
+            await refreshPresence()
+        }
+    }
+
+    private var statusText: String {
+        hasSavedPassword
+            ? language.localized(
+                "A separate sudo password is saved in the encrypted vault; it takes precedence over the SSH connection password.",
+                "单独的 sudo 密码已保存在加密密码库中，并优先于 SSH 连接密码。"
+            )
+            : language.localized(
+                "Using the saved SSH connection password. If the sudo password differs, enter and save it here.",
+                "当前使用已保存的 SSH 连接密码。如果 sudo 密码不同，请在这里输入并保存。"
+            )
+    }
+
+    private func refreshPresence() async {
+        let account = sshAccount
+        let saved = await Task.detached(priority: .userInitiated) {
+            (try? SudoCredentialStore.hasSavedPassword(sshAccount: account))
+                ?? false
+        }.value
+        hasSavedPassword = saved
+    }
+
+    private func save() {
+        let secret = password
+        let account = sshAccount
+        guard !secret.isEmpty else { return }
+        isBusy = true
+        status = language.localized(
+            "Saving to the local encrypted vault…",
+            "正在保存到本地加密密码库…"
+        )
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try SudoCredentialStore.save(
+                        secret: secret,
+                        sshAccount: account
+                    )
+                }.value
+                password = ""
+                hasSavedPassword = true
+                status = language.localized(
+                    "Separate sudo password saved.",
+                    "单独的 sudo 密码已保存。"
+                )
+            } catch {
+                status = language.localized(
+                    "Could not save the sudo password.",
+                    "无法保存 sudo 密码。"
+                )
+            }
+            isBusy = false
+        }
+    }
+
+    private func remove() {
+        let account = sshAccount
+        isBusy = true
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try SudoCredentialStore.delete(sshAccount: account)
+                }.value
+                hasSavedPassword = false
+                status = language.localized(
+                    "Separate sudo password removed; the saved SSH connection password will be used.",
+                    "单独的 sudo 密码已移除；将使用已保存的 SSH 连接密码。"
+                )
+            } catch {
+                status = language.localized(
+                    "Could not remove the sudo password.",
+                    "无法移除 sudo 密码。"
+                )
+            }
+            isBusy = false
+        }
     }
 }
 
@@ -2129,6 +2594,12 @@ private struct SessionEditor<Trailing: View>: View {
     @State private var isConfirmingPasswordDeletion = false
     @State private var savedCredentialPresence:
         CredentialOperationPolicy.SavedCredentialPresence = .unknown
+    /// Local, non-secret state of the `-i` file. Refreshed when the path
+    /// changes so a browser-downloaded `0644` AWS `.pem` is visible before a
+    /// connection attempt, not after a `Permission denied (publickey)`.
+    @State private var identityFileInspection: SSHIdentityFileInspection? = nil
+    @State private var identityFileRepairStatus = ""
+    @State private var isRepairingIdentityFile = false
 
     var body: some View {
         Form {
@@ -2166,7 +2637,14 @@ private struct SessionEditor<Trailing: View>: View {
             trailing
         }
         .formStyle(.grouped)
-        .onAppear(perform: initializeCredentialTarget)
+        .onAppear {
+            initializeCredentialTarget()
+            refreshIdentityFileInspection()
+        }
+        .onChange(of: draft.identityFile) { _, _ in
+            identityFileRepairStatus = ""
+            refreshIdentityFileInspection()
+        }
         .onChange(of: draft.connectionType) { oldType, newType in
             if draft.port == oldType.defaultPort {
                 draft.port = newType.defaultPort
@@ -2270,6 +2748,8 @@ private struct SessionEditor<Trailing: View>: View {
                     .help(language.localized("Choose a private key file", "选择 SSH 私钥文件"))
                 }
 
+                identityFileDiagnostics
+
                 if !draft.identityFile.isBlank,
                    !SSHIdentityFileAccess.hasStoredAccess(for: draft.identityFile) {
                     Label(
@@ -2307,13 +2787,67 @@ private struct SessionEditor<Trailing: View>: View {
         Section {
             LabeledContent(
                 language.localized("Runs on", "运行于"),
-                value: language.localized("This Mac", "这台 Mac")
+                value: AppSandboxRuntime.isSandboxed
+                    ? language.localized("This Mac (App Sandbox)", "这台 Mac（App 沙盒受限）")
+                    : language.localized("This Mac (Full Local Access)", "这台 Mac（完整本机权限）")
             )
+
+            if AppSandboxRuntime.isSandboxed {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(
+                        language.localized(
+                            "macOS App Sandbox blocks sudo/su and restricts protected folders in Local Shell. Switch to Local SSH (127.0.0.1) for full terminal access.",
+                            "macOS App 沙盒会拦截本地 Shell 中的 sudo/su 并限制受保护目录。切换为本机 SSH (127.0.0.1) 即可获得完整终端权限。"
+                        ),
+                        systemImage: "lock.shield"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("local-shell-properties-sandbox-notice")
+
+                    HStack(spacing: 8) {
+                        Button(language.localized("Switch to Local SSH (127.0.0.1)", "切换为本机 SSH (127.0.0.1)")) {
+                            draft.connectionType = .ssh
+                            draft.host = "127.0.0.1"
+                            draft.port = RemoteConnectionType.ssh.defaultPort
+                            if draft.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                draft.username = NSUserName()
+                            }
+                            let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmedName.isEmpty
+                                || trimmedName == "New Server"
+                                || trimmedName == "Local Shell"
+                                || trimmedName == "本地 Shell" {
+                                draft.name = LocalMacSSHGuide.defaultSessionName(language: language)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("local-shell-properties-switch-ssh-button")
+
+                        Button(language.localized("Remote Login Settings", "远程登录设置")) {
+                            RemoteLoginSystemSettings.open()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("local-shell-properties-remote-login-button")
+                    }
+                }
+                .padding(.vertical, 2)
+            }
         } footer: {
-            Text(language.localized(
-                "Opens an interactive shell on this Mac. If you switch a pane to root, AI terminal commands in that pane run as root too.",
-                "在这台 Mac 上打开交互式 shell。如果你把某个窗格切到 root，AI 在该窗格中的终端命令也会以 root 执行。"
-            ))
+            if AppSandboxRuntime.isSandboxed {
+                Text(language.localized(
+                    "To connect via Local SSH (127.0.0.1), turn on Remote Login in System Settings > General > Sharing. If you switch a pane to root, AI terminal commands in that pane run as root too.",
+                    "使用本机 SSH (127.0.0.1) 前，请在“系统设置 > 通用 > 共享”中开启“远程登录”。如果你把某个窗格切到 root，AI 在该窗格中的终端命令也会以 root 执行。"
+                ))
+            } else {
+                Text(language.localized(
+                    "Opens an unrestricted interactive shell on this Mac. If you switch a pane to root, AI terminal commands in that pane run as root too.",
+                    "在这台 Mac 上打开完整权限的交互式 shell。如果你把某个窗格切到 root，AI 在该窗格中的终端命令也会以 root 执行。"
+                ))
+            }
         }
 
         mcpSection
@@ -2340,8 +2874,8 @@ private struct SessionEditor<Trailing: View>: View {
             Text(language.localized("Connection", "连接"))
         } footer: {
             Text(language.localized(
-                "Connects directly to this host. For a Windows PC on another network, pair its Windows Companion through a relay station.",
-                "直接连接此主机。如需连接其他网络中的 Windows 电脑，请通过中转站配对它的 Windows Companion。"
+                "Connects directly to this host for RDP and LAN Direct Companion. For a Windows PC on another network, pair its Windows Companion through a relay station in Companion Devices.",
+                "直接连接此主机用于 RDP 与局域网直连 Companion。如需连接其他网络中的 Windows 电脑，请在“Companion 设备”中通过中转站配对。"
             ))
         }
 
@@ -2492,6 +3026,122 @@ private struct SessionEditor<Trailing: View>: View {
         )
     }
 
+    /// Inline, non-secret state of the configured private key. This is the
+    /// difference between "my key does not work" and "ssh will not load a 0644
+    /// AWS .pem", which OpenSSH only reports after a full handshake.
+    @ViewBuilder
+    private var identityFileDiagnostics: some View {
+        if let inspection = identityFileInspection,
+           inspection.status != .notConfigured {
+            VStack(alignment: .trailing, spacing: 6) {
+                Label(
+                    identityFileStatusText(inspection),
+                    systemImage: inspection.blocksKeyAuthentication
+                        ? "exclamationmark.triangle.fill"
+                        : "checkmark.shield.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(inspection.blocksKeyAuthentication ? Color.orange : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("session-identity-status")
+
+                HStack(spacing: 10) {
+                    if inspection.canRepairPermissions {
+                        Button {
+                            repairIdentityFilePermissions()
+                        } label: {
+                            Label(
+                                language.localized("Restrict to 600", "权限收紧为 600"),
+                                systemImage: "lock.fill"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isRepairingIdentityFile)
+                        .accessibilityIdentifier("session-identity-fix-permissions-button")
+                    }
+                    Text(identityFileRepairStatus)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("session-identity-repair-status")
+                }
+            }
+        }
+    }
+
+    private func identityFileStatusText(_ inspection: SSHIdentityFileInspection) -> String {
+        switch inspection.status {
+        case .notConfigured:
+            return ""
+        case .ready:
+            return language.localized(
+                "ssh can load \(inspection.storedPath). Key authentication will not ask for a password.",
+                "ssh 可以加载 \(inspection.storedPath)。密钥认证不会再要求输入密码。"
+            )
+        case .notFound:
+            return language.localized(
+                "No file exists at \(inspection.expandedPath). AWS .pem files are usually downloaded to ~/Downloads.",
+                "\(inspection.expandedPath) 不存在。AWS 下载的 .pem 通常位于 ~/Downloads。"
+            )
+        case .notARegularFile:
+            return language.localized(
+                "\(inspection.expandedPath) is not a regular file. Select the .pem itself, not its folder.",
+                "\(inspection.expandedPath) 不是普通文件。请选择 .pem 文件本身，而不是它所在的文件夹。"
+            )
+        case .notReadable:
+            return language.localized(
+                "\(inspection.expandedPath) exists but this sandboxed app cannot read it. Move the key into ~/Downloads, or choose it again with Browse so macOS grants access for this app session.",
+                "\(inspection.expandedPath) 存在，但当前沙盒无法读取。请把私钥移到 ~/Downloads，或用「浏览」重新选择，让 macOS 在本应用会话中授予访问权。"
+            )
+        case .permissionsTooOpen(let octal, let wrongOwner):
+            if wrongOwner {
+                return language.localized(
+                    "\(inspection.storedPath) is owned by another account. OpenSSH ignores keys it does not own.",
+                    "\(inspection.storedPath) 属于其他账户。OpenSSH 会忽略不属于当前用户的私钥。"
+                )
+            }
+            return language.localized(
+                "Permissions \(octal) are too open for an SSH key. OpenSSH ignores it and the server answers \"Permission denied (publickey)\". Browsers download AWS .pem files as 0644; ssh requires 600.",
+                "权限 \(octal) 对 SSH 私钥过宽。OpenSSH 会直接忽略它，服务器只会返回「Permission denied (publickey)」。浏览器下载的 AWS .pem 是 0644，而 ssh 要求 600。"
+            )
+        case .puttyFormat:
+            return language.localized(
+                "\(inspection.storedPath) is a PuTTY .ppk file. Convert it to OpenSSH format first: puttygen key.ppk -O private-openssh -o key.pem",
+                "\(inspection.storedPath) 是 PuTTY 的 .ppk 格式。请先转换为 OpenSSH 格式：puttygen key.ppk -O private-openssh -o key.pem"
+            )
+        case .unsupportedFormat:
+            return language.localized(
+                "\(inspection.storedPath) does not start with an OpenSSH or PEM private key header. Check that you selected the private key, not the .pub file.",
+                "\(inspection.storedPath) 的开头不是 OpenSSH 或 PEM 私钥头。请确认选择的是私钥，而不是 .pub 公钥。"
+            )
+        }
+    }
+
+    private func refreshIdentityFileInspection() {
+        identityFileInspection = SSHIdentityFileInspector.inspect(
+            storedPath: draft.identityFile
+        )
+    }
+
+    private func repairIdentityFilePermissions() {
+        guard !isRepairingIdentityFile else { return }
+        isRepairingIdentityFile = true
+        defer { isRepairingIdentityFile = false }
+        do {
+            let previous = try SSHIdentityFilePermissionRepair.restrictToOwnerOnly(
+                storedPath: draft.identityFile
+            )
+            identityFileRepairStatus = language.localized(
+                "Permissions changed from \(String(format: "%04o", UInt32(truncatingIfNeeded: previous))) to 0600.",
+                "权限已从 \(String(format: "%04o", UInt32(truncatingIfNeeded: previous))) 改为 0600。"
+            )
+        } catch {
+            identityFileRepairStatus = error.localizedDescription
+        }
+        refreshIdentityFileInspection()
+    }
+
     @ViewBuilder
     private var passwordRows: some View {
         LabeledContent(passwordSectionTitle) {
@@ -2576,15 +3226,36 @@ private struct SessionEditor<Trailing: View>: View {
             "删除已保存的 SSH 密码？"
         )
     }
-
     private var mcpSection: some View {
         Section {
             Toggle(mcpEnabledTitle, isOn: $draft.mcpEnabled)
                 .accessibilityIdentifier("session-mcp-enabled-toggle")
+                .onChange(of: draft.mcpEnabled) { _, isEnabled in
+                    if !isEnabled {
+                        draft.mcpAllowSudo = false
+                    }
+                }
 
             Toggle(persistentMCPControlTitle, isOn: persistentMCPControlBinding)
                 .disabled(!draft.mcpEnabled)
                 .accessibilityIdentifier("session-mcp-always-control-toggle")
+
+            if draft.connectionType == .ssh {
+                Toggle(sudoMCPControlTitle, isOn: sudoMCPControlBinding)
+                    .disabled(!draft.mcpEnabled)
+                    .accessibilityIdentifier("session-mcp-sudo-toggle")
+
+                Text(language.localized(
+                    sudoMCPControlHelpEnglish,
+                    sudoMCPControlHelpChinese
+                ))
+                .font(.caption)
+                .foregroundStyle(.orange)
+
+                if draft.mcpAllowSudo {
+                    SudoPasswordControl(sshAccount: draft.credentialAccount)
+                }
+            }
 
             TextField(text: $draft.mcpAlias, prompt: Text(proposedMCPAlias)) {
                 Text(language.localized("MCP alias", "MCP 别名"))
@@ -2678,6 +3349,36 @@ private struct SessionEditor<Trailing: View>: View {
                 }
             }
         )
+    }
+
+    private var sudoMCPControlTitle: String {
+        language.localized(
+            "Allow AI sudo commands on this SSH server",
+            "允许 AI 在这台 SSH 服务器上执行 sudo 命令"
+        )
+    }
+
+    private var sudoMCPControlBinding: Binding<Bool> {
+        Binding(
+            get: {
+                draft.connectionType == .ssh
+                    && draft.mcpEnabled
+                    && draft.mcpAllowSudo
+            },
+            set: { isEnabled in
+                draft.mcpAllowSudo = isEnabled
+                    && draft.connectionType == .ssh
+                    && draft.mcpEnabled
+            }
+        )
+    }
+
+    private var sudoMCPControlHelpEnglish: String {
+        "Registered AI clients can call jts_sudo_exec to run root commands with a separately saved sudo password, or with this server's saved SSH password when no separate password is saved. The password is read from the local encrypted vault and sent only to the remote sudo -S process over the SSH channel's stdin; it is never returned to the AI client, written to the terminal, logged, or included in audit. The command's stdin is /dev/null. Enable this only for a trusted server and client. A wrong or missing password fails without retry."
+    }
+
+    private var sudoMCPControlHelpChinese: String {
+        "已注册的 AI 客户端可以调用 jts_sudo_exec，使用单独保存的 sudo 密码执行 root 命令；如果未保存单独密码，则使用这台服务器已保存的 SSH 密码。密码只从本地加密 vault 读取，并通过 SSH 通道的 stdin 交给远端 sudo -S；不会返回给 AI 客户端、写入终端、写入日志或进入审计。命令自身的 stdin 是 /dev/null。只应对可信服务器和客户端开启。密码错误或缺失时会失败且不会自动重试。"
     }
 
     private var supportsPasswordStorage: Bool {
@@ -3192,13 +3893,15 @@ private struct SessionEditor<Trailing: View>: View {
         // Sandbox otherwise denies ssh the key after this launch.
         SSHIdentityFileAccess.remember(url)
         draft.identityFile = SSHIdentityFileSelectionPolicy.displayPath(for: url)
+        identityFileRepairStatus = ""
+        refreshIdentityFileInspection()
     }
 }
 
 enum SSHIdentityFileSelectionPolicy {
     static func defaultDirectoryURL(
         currentPath: String,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        homeDirectory: URL = MCPClientHostEnvironment.accountHomeDirectory(),
         fileManager: FileManager = .default
     ) -> URL {
         let expandedCurrentPath = expandedPath(currentPath, homeDirectory: homeDirectory)
@@ -3216,7 +3919,7 @@ enum SSHIdentityFileSelectionPolicy {
 
     static func displayPath(
         for url: URL,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDirectory: URL = MCPClientHostEnvironment.accountHomeDirectory()
     ) -> String {
         let path = url.path
         let homePath = homeDirectory.path
@@ -3232,13 +3935,7 @@ enum SSHIdentityFileSelectionPolicy {
     private static func expandedPath(_ path: String, homeDirectory: URL) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        if trimmed == "~" { return homeDirectory.path }
-        if trimmed.hasPrefix("~/") {
-            return homeDirectory
-                .appendingPathComponent(String(trimmed.dropFirst(2)))
-                .path
-        }
-        return (trimmed as NSString).expandingTildeInPath
+        return MCPClientHostEnvironment.expandingTilde(in: trimmed, homeDirectory: homeDirectory)
     }
 
     private static func directoryURL(forExpandedPath path: String, fileManager: FileManager) -> URL? {
@@ -3321,13 +4018,12 @@ private struct ServerPropertiesSheet: View {
                 }
             }
 
-            Divider()
-
-            HStack(spacing: 8) {
+            ObsidianFooterBar {
                 if deleteServer != nil {
                     Button(language.localized("Delete Server…", "删除服务器…"), role: .destructive) {
                         isConfirmingDeletion = true
                     }
+                    .buttonStyle(ObsidianButtonStyle(tone: .danger, compact: true))
                     .disabled(credentialOperationState.isRunning)
                     .accessibilityIdentifier("server-properties-delete-button")
                 }
@@ -3336,7 +4032,7 @@ private struct ServerPropertiesSheet: View {
 
                 if !saveStatus.isBlank {
                     Text(saveStatus)
-                        .font(.caption)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
@@ -3345,6 +4041,7 @@ private struct ServerPropertiesSheet: View {
                     guard !credentialOperationState.isRunning else { return }
                     close()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                 .keyboardShortcut(.cancelAction)
                 .disabled(credentialOperationState.isRunning)
                 .accessibilityIdentifier("server-properties-cancel-button")
@@ -3352,6 +4049,7 @@ private struct ServerPropertiesSheet: View {
                 Button(language.localized("Save", "保存")) {
                     save()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
                 .keyboardShortcut(.defaultAction)
                 .disabled(
                     !hasChanges ||
@@ -3361,8 +4059,6 @@ private struct ServerPropertiesSheet: View {
                 )
                 .accessibilityIdentifier("server-properties-save-button")
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
         }
         .frame(minWidth: 540, idealWidth: 600, minHeight: 520, idealHeight: 720)
         .accessibilityElement(children: .contain)
@@ -3929,6 +4625,7 @@ final class RemoteFilesWorkspaceStore: ObservableObject {
 
 private struct RemoteFilesPanel: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \RemoteTransferTask.updatedAt, order: .reverse) private var transferTasks: [RemoteTransferTask]
     @Bindable var session: RemoteSession
@@ -3939,6 +4636,8 @@ private struct RemoteFilesPanel: View {
     @State private var isCreatingFolder = false
     @State private var isRenaming = false
     @State private var entryPendingDeletion: RemoteFileEntry?
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
     private let sftpTransport = RemoteSFTPTransport()
     private let remoteCommandRunner = AuthenticatedRemoteCommandRunner()
@@ -4234,9 +4933,9 @@ private struct RemoteFilesPanel: View {
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
         .menuStyle(.button)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.bar)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(palette.subBarBackground)
     }
 
     /// Finder-style status bar: progress or errors first, otherwise the
@@ -4247,11 +4946,11 @@ private struct RemoteFilesPanel: View {
                 ProgressView()
                     .controlSize(.small)
                 Text(workspace.operationMessage)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText)
                     .lineLimit(1)
             } else if let errorMessage = workspace.errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(palette.rose)
                     .lineLimit(2)
                     .textSelection(.enabled)
                     .help(errorMessage)
@@ -4259,15 +4958,15 @@ private struct RemoteFilesPanel: View {
                 Button(language.localized("Server Properties", "服务器属性")) {
                     openServerProperties()
                 }
-                .controlSize(.small)
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
             } else if let result = workspace.result, !result.succeeded {
                 Text(RemoteSFTPTransport.failureMessage(for: result))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(palette.rose)
                     .lineLimit(2)
                     .textSelection(.enabled)
             } else {
                 Text(statusText)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(statusText)
@@ -4280,7 +4979,7 @@ private struct RemoteFilesPanel: View {
                     language.localized("Editing \(editDraft.remoteName)", "正在编辑 \(editDraft.remoteName)"),
                     systemImage: "pencil"
                 )
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.humanAccent)
                 .lineLimit(1)
                 .help(editDraft.summary)
             }
@@ -4291,17 +4990,17 @@ private struct RemoteFilesPanel: View {
                 } label: {
                     Label(transferHistorySummary, systemImage: "arrow.up.arrow.down.circle")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                 .help(language.localized("Transfer History", "传输记录"))
                 .popover(isPresented: $isTransferHistoryPresented, arrowEdge: .top) {
                     transferHistoryPopover
                 }
             }
         }
-        .font(.callout)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(.bar)
+        .font(.system(size: 11.5))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(palette.footerBackground)
     }
 
     private func navigate(to path: String) {
@@ -5194,7 +5893,7 @@ private struct RemoteFilesPanel: View {
     }
 
     private func revealTransfer(_ task: RemoteTransferTask) {
-        let url = URL(fileURLWithPath: (task.localPath as NSString).expandingTildeInPath)
+        let url = URL(fileURLWithPath: MCPClientHostEnvironment.expandingTilde(in: task.localPath))
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
@@ -5207,12 +5906,15 @@ private struct RemoteFilesPanel: View {
 /// tunnel in a form, and the running tunnel's state with Start/Stop.
 private struct TunnelPanel: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \SavedSSHTunnel.updatedAt, order: .reverse) private var savedTunnels: [SavedSSHTunnel]
     let session: RemoteSession
     @ObservedObject var manager: SSHTunnelManager
     @State private var configuration = SSHTunnelConfiguration()
     @State private var selectedSavedTunnelID: PersistentIdentifier?
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
     private var sessionTunnels: [SavedSSHTunnel] {
         savedTunnels.filter { $0.sessionConnectionKey == session.connectionKey }
@@ -5317,65 +6019,109 @@ private struct TunnelPanel: View {
             Spacer()
         }
         .buttonStyle(.borderless)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(palette.subBarBackground)
     }
 
     private var editor: some View {
-        Form {
-            Section {
-                TextField(text: $configuration.name, prompt: Text("Postgres Tunnel")) {
-                    Text(language.localized("Name", "名称"))
-                }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                ObsidianCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            ObsidianSectionHeader(title: selectedSavedTunnelID == nil
+                                ? language.localized("New Tunnel", "新建隧道")
+                                : language.localized("Saved Tunnel", "已保存的隧道"))
+                            Spacer()
+                            WorkspaceSegmentedControl(
+                                options: Array(SSHTunnelKind.allCases),
+                                selection: $configuration.kind,
+                                title: { tunnelKindTitle($0) },
+                                accent: palette.humanAccent
+                            )
+                        }
 
-                Picker(language.localized("Type", "类型"), selection: $configuration.kind) {
-                    ForEach(SSHTunnelKind.allCases) { kind in
-                        Text(tunnelKindTitle(kind)).tag(kind)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(language.localized("Name", "名称"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.secondaryText)
+                            ObsidianInputWell(placeholder: "Postgres Tunnel", text: $configuration.name)
+                        }
+
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(language.localized("Bind Address", "绑定地址"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.secondaryText)
+                                ObsidianInputWell(placeholder: "127.0.0.1", text: $configuration.bindAddress, monospaced: true)
+                            }
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(language.localized("Local Port", "本地端口"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.secondaryText)
+                                ObsidianInsetWell(paddingHorizontal: 10, paddingVertical: 7) {
+                                    TextField("5432", value: $configuration.localPort, format: .number.grouping(.never))
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(palette.primaryText)
+                                }
+                            }
+                            .frame(width: 140)
+                        }
+
+                        if configuration.kind != .dynamic {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(language.localized("Destination Host", "目标主机"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(palette.secondaryText)
+                                    ObsidianInputWell(placeholder: "127.0.0.1", text: $configuration.destinationHost, monospaced: true)
+                                }
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(language.localized("Destination Port", "目标端口"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(palette.secondaryText)
+                                    ObsidianInsetWell(paddingHorizontal: 10, paddingVertical: 7) {
+                                        TextField("5432", value: $configuration.destinationPort, format: .number.grouping(.never))
+                                            .textFieldStyle(.plain)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(palette.primaryText)
+                                    }
+                                }
+                                .frame(width: 140)
+                            }
+                        }
+
+                        Toggle(language.localized("Reconnect if the tunnel drops", "隧道断开时自动重连"), isOn: $configuration.autoReconnect)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.primaryText)
+
+                        if let validationMessage {
+                            Label(validationMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.amber)
+                        } else {
+                            Text(configuration.supportsLocalReadinessCheck
+                                ? language.localized(
+                                    "After starting, JTS Terminal checks that \(configuration.localEndpointSummary) accepts connections.",
+                                    "启动后，JTS Terminal 会检查 \(configuration.localEndpointSummary) 是否可以连接。"
+                                )
+                                : language.localized(
+                                    "Remote tunnels listen on the server and cannot be checked from this Mac.",
+                                    "远程隧道在服务器上监听，无法从这台 Mac 检查。"
+                                ))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.mutedText)
+                        }
                     }
-                }
-                .pickerStyle(.segmented)
-
-                TextField(text: $configuration.bindAddress, prompt: Text("127.0.0.1")) {
-                    Text(language.localized("Bind address", "绑定地址"))
-                }
-
-                TextField(value: $configuration.localPort, format: .number.grouping(.never)) {
-                    Text(language.localized("Local port", "本地端口"))
-                }
-
-                if configuration.kind != .dynamic {
-                    TextField(text: $configuration.destinationHost, prompt: Text("127.0.0.1")) {
-                        Text(language.localized("Destination host", "目标主机"))
-                    }
-
-                    TextField(value: $configuration.destinationPort, format: .number.grouping(.never)) {
-                        Text(language.localized("Destination port", "目标端口"))
-                    }
-                }
-
-                Toggle(language.localized("Reconnect if the tunnel drops", "隧道断开时自动重连"), isOn: $configuration.autoReconnect)
-            } header: {
-                Text(selectedSavedTunnelID == nil
-                    ? language.localized("New Tunnel", "新建隧道")
-                    : language.localized("Saved Tunnel", "已保存的隧道"))
-            } footer: {
-                if let validationMessage {
-                    Label(validationMessage, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                } else {
-                    Text(configuration.supportsLocalReadinessCheck
-                        ? language.localized(
-                            "After starting, JTS Terminal checks that \(configuration.localEndpointSummary) accepts connections.",
-                            "启动后，JTS Terminal 会检查 \(configuration.localEndpointSummary) 是否可以连接。"
-                        )
-                        : language.localized(
-                            "Remote tunnels listen on the server and cannot be checked from this Mac.",
-                            "远程隧道在服务器上监听，无法从这台 Mac 检查。"
-                        ))
                 }
             }
+            .padding(16)
         }
-        .formStyle(.grouped)
+        .background(palette.windowBackground)
     }
 
     private var statusBar: some View {
@@ -5388,8 +6134,8 @@ private struct TunnelPanel: View {
                 Image(systemName: manager.isRunning ? "circle.fill" : "circle.dashed")
                     .foregroundStyle(statusColor)
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            .font(.system(size: 12))
+            .foregroundStyle(palette.secondaryText)
 
             Spacer(minLength: 12)
 
@@ -5399,6 +6145,7 @@ private struct TunnelPanel: View {
             ) {
                 saveCurrent()
             }
+            .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
             .disabled(!session.isConnectable || validationMessage != nil)
 
             if manager.isRunning || manager.isReconnectScheduled {
@@ -5408,16 +6155,18 @@ private struct TunnelPanel: View {
                 ) {
                     manager.stop()
                 }
+                .buttonStyle(ObsidianButtonStyle(tone: .danger, compact: true))
             } else {
                 Button(language.localized("Start Tunnel", "启动隧道")) {
                     manager.start(session: session, configuration: configuration)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
                 .disabled(!session.isConnectable || validationMessage != nil)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        .background(palette.footerBackground)
     }
 
     private var statusColor: Color {
@@ -5496,6 +6245,7 @@ private struct TunnelPanel: View {
 
 private struct EmbeddedSSHPanel: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     let session: RemoteSession
     let title: String
     @ObservedObject var terminalWorkspace: TerminalWorkspaceState
@@ -5503,7 +6253,11 @@ private struct EmbeddedSSHPanel: View {
     @ObservedObject var terminalWorkspaceStore: TerminalWorkspaceStore
     @ObservedObject var terminalBroadcastCoordinator: TerminalBroadcastCoordinator
     let autoStart: Bool
+    let openLocalSSH: () -> Void
     @State private var terminalViewportSize = CGSize.zero
+    @State private var isSandboxBannerDismissed = false
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
     init(
         session: RemoteSession,
@@ -5513,7 +6267,8 @@ private struct EmbeddedSSHPanel: View {
         sessions: [RemoteSession],
         terminalWorkspaceStore: TerminalWorkspaceStore,
         terminalBroadcastCoordinator: TerminalBroadcastCoordinator,
-        autoStart: Bool = false
+        autoStart: Bool = false,
+        openLocalSSH: @escaping () -> Void = {}
     ) {
         self.session = session
         self.title = title
@@ -5522,7 +6277,15 @@ private struct EmbeddedSSHPanel: View {
         self.terminalWorkspaceStore = terminalWorkspaceStore
         self.terminalBroadcastCoordinator = terminalBroadcastCoordinator
         self.autoStart = autoStart
+        self.openLocalSSH = openLocalSSH
         _ = initialKind
+    }
+
+    private var shouldShowLocalShellSandboxNotice: Bool {
+        AppSandboxRuntime.isSandboxed
+            && !isSandboxBannerDismissed
+            && (session.connectionType == .localShell
+                || terminalWorkspace.selectedPane?.kind == .localShell)
     }
 
     var body: some View {
@@ -5534,13 +6297,20 @@ private struct EmbeddedSSHPanel: View {
                 )
                 .frame(minWidth: 112)
 
+                Spacer(minLength: 8)
+
                 terminalActions
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.bar)
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(palette.subBarBackground)
 
-            Divider()
+            Divider().overlay(palette.hairline)
+
+            if shouldShowLocalShellSandboxNotice {
+                localShellSandboxBanner
+                Divider().overlay(palette.hairline)
+            }
 
             if let tab = terminalWorkspace.selectedTab {
                 TerminalTabView(
@@ -5555,83 +6325,137 @@ private struct EmbeddedSSHPanel: View {
                 TerminalBlankPane()
             }
         }
+        .background(palette.terminalCanvas)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Multi-Exec, Split and New Tab as compact icon buttons at the end of
-    /// the tab bar, the way Terminal and Safari place tab actions.
-    private var terminalActions: some View {
-        HStack(spacing: 4) {
-            Button(action: openMultiExec) {
-                Label(
-                    language.localized("Multi-Exec", "批量执行"),
-                    systemImage: "rectangle.3.group.bubble"
-                )
+    private var localShellSandboxBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.shield")
+                .foregroundStyle(.orange)
+
+            Text(language.localized(
+                "macOS App Sandbox limits Local Shell (no sudo/su and restricted folders). Use Local SSH (127.0.0.1) for full shell access.",
+                "macOS App 沙盒限制了本地 Shell（无法执行 sudo/su 且部分目录受限）。一键使用本机 SSH (127.0.0.1) 即可获得完整终端权限。"
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("local-shell-sandbox-banner-text")
+
+            Spacer(minLength: 8)
+
+            Button(language.localized("Use Local SSH (127.0.0.1)", "一键本机 SSH (127.0.0.1)")) {
+                openLocalSSH()
             }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .accessibilityIdentifier("local-shell-switch-to-local-ssh-button")
+
+            Button(language.localized("Remote Login", "远程登录设置")) {
+                RemoteLoginSystemSettings.open()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(language.localized(
+                "Open System Settings > Sharing to enable Remote Login (SSH)",
+                "打开“系统设置 > 共享”以开启“远程登录 (SSH)”"
+            ))
+            .accessibilityIdentifier("local-shell-remote-login-settings-button")
+
+            Button {
+                isSandboxBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(language.localized("Dismiss notice", "隐藏提示"))
+            .accessibilityLabel(language.localized("Dismiss notice", "隐藏提示"))
+            .accessibilityIdentifier("local-shell-sandbox-banner-dismiss-button")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.08))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("local-shell-sandbox-banner")
+    }
+
+    /// Multi-Exec, Split, New Tab and single-pane Start/Stop actions aligned at
+    /// the trailing edge of the redesigned Human Mode tab bar.
+    private var terminalActions: some View {
+        HStack(spacing: 6) {
+            Button(action: openMultiExec) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 18, height: 16)
+            }
+            .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
             .help(multiExecHelpText)
+            .accessibilityLabel(language.localized("Multi-Exec", "批量执行"))
             .accessibilityIdentifier("terminal-multi-exec-button")
 
-            Menu {
-                splitActions
-            } label: {
-                Label(language.localized("Split", "分屏"), systemImage: "rectangle.split.2x1")
+            HStack(spacing: 2) {
+                Button {
+                    _ = terminalWorkspace.splitSelectedPane(
+                        axis: .horizontal,
+                        availableSize: terminalViewportSize
+                    )
+                } label: {
+                    Image(systemName: "rectangle.split.2x1")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(canSplit(.horizontal) ? palette.secondaryText : palette.mutedText.opacity(0.5))
+                .disabled(!canSplit(.horizontal))
+                .help(splitActionHelp(.horizontal))
+                .accessibilityIdentifier("terminal-split-right-button")
+
+                Button {
+                    _ = terminalWorkspace.splitSelectedPane(
+                        axis: .vertical,
+                        availableSize: terminalViewportSize
+                    )
+                } label: {
+                    Image(systemName: "rectangle.split.1x2")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(canSplit(.vertical) ? palette.secondaryText : palette.mutedText.opacity(0.5))
+                .disabled(!canSplit(.vertical))
+                .help(splitActionHelp(.vertical))
+                .accessibilityIdentifier("terminal-split-below-button")
             }
-            .disabled(terminalWorkspace.selectedPane == nil)
-            .help(splitMenuHelpText)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(palette.buttonSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(palette.subtleBorder, lineWidth: 1)
+            )
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("terminal-split-menu")
 
             newTabMenu
+
+            if let tab = terminalWorkspace.selectedTab,
+               tab.panes.count == 1,
+               let pane = tab.panes.first,
+               let processSession = terminalWorkspace.processSession(for: pane) {
+                SinglePaneProcessControlButton(
+                    session: session,
+                    kind: pane.kind,
+                    interactiveSession: processSession
+                )
+            }
         }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .menuStyle(.button)
         .fixedSize()
-    }
-
-    @ViewBuilder
-    private var splitActions: some View {
-        Button {
-            _ = terminalWorkspace.splitSelectedPane(
-                axis: .horizontal,
-                availableSize: terminalViewportSize
-            )
-        } label: {
-            Label(
-                language.localized("Split Right", "向右分屏"),
-                systemImage: "rectangle.split.2x1"
-            )
-        }
-        .disabled(!canSplit(.horizontal))
-        .help(splitActionHelp(.horizontal))
-        .accessibilityIdentifier("terminal-split-right-button")
-
-        Button {
-            _ = terminalWorkspace.splitSelectedPane(
-                axis: .vertical,
-                availableSize: terminalViewportSize
-            )
-        } label: {
-            Label(
-                language.localized("Split Below", "向下分屏"),
-                systemImage: "rectangle.split.1x2"
-            )
-        }
-        .disabled(!canSplit(.vertical))
-        .help(splitActionHelp(.vertical))
-        .accessibilityIdentifier("terminal-split-below-button")
-
-        Divider()
-
-        Button(role: .destructive) {
-            terminalWorkspace.closeFocusedPane()
-        } label: {
-            Label(
-                language.localized("Close Active Pane", "关闭当前窗格"),
-                systemImage: "xmark.rectangle"
-            )
-        }
-        .disabled(terminalWorkspace.selectedPane == nil)
-        .accessibilityIdentifier("terminal-close-active-pane-button")
     }
 
     private var newTabMenu: some View {
@@ -5654,9 +6478,37 @@ private struct EmbeddedSSHPanel: View {
                     systemImage: "apple.terminal"
                 )
             }
+
+            if let tab = terminalWorkspace.selectedTab, tab.panes.count > 1 {
+                Divider()
+                Button(role: .destructive) {
+                    terminalWorkspace.closeFocusedPane()
+                } label: {
+                    Label(
+                        language.localized("Close Active Pane", "关闭当前窗格"),
+                        systemImage: "xmark.rectangle"
+                    )
+                }
+                .accessibilityIdentifier("terminal-close-active-pane-button")
+            }
         } label: {
-            Label(language.localized("New Tab", "新建标签页"), systemImage: "plus")
+            Image(systemName: "plus")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.secondaryText)
+                .frame(width: 24, height: 24)
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26, height: 24)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(palette.buttonSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(palette.subtleBorder, lineWidth: 1)
+        )
+        .fixedSize()
         .help(language.localized("Open a new terminal tab.", "新建终端标签页。"))
         .accessibilityLabel(language.localized("New Tab", "新建标签页"))
         .accessibilityIdentifier("terminal-new-tab-menu")
@@ -5673,23 +6525,6 @@ private struct EmbeddedSSHPanel: View {
             "Review one command and run it in two or more terminal panes that you explicitly marked Ready.",
             "审阅一条命令，并在两个或更多已明确标记为“就绪”的终端窗格中执行。"
         )
-    }
-
-    private var splitMenuHelpText: String {
-        canSplit(.horizontal) || canSplit(.vertical)
-            ? language.localized(
-                "Split the active terminal pane where the current workspace has room.",
-                "在当前工作区空间允许时拆分活动终端窗格。"
-            )
-            : terminalWorkspace.canSplitSelectedPane
-                ? language.localized(
-                    "Enlarge the terminal workspace to create another pane.",
-                    "请放大终端工作区后再创建窗格。"
-                )
-                : language.localized(
-                    "This tab already has the maximum number of panes.",
-                    "当前标签页已达到窗格数量上限。"
-                )
     }
 
     private func canSplit(
@@ -5731,11 +6566,71 @@ private struct EmbeddedSSHPanel: View {
     }
 }
 
+private struct SinglePaneProcessControlButton: View {
+    @Environment(\.appLanguage) private var language
+    let session: RemoteSession
+    let kind: TerminalWorkspaceState.Kind
+    @ObservedObject var interactiveSession: InteractiveProcessSession
+
+    var body: some View {
+        if interactiveSession.isRunning
+            || interactiveSession.isReconnectScheduled
+            || interactiveSession.isSSHStartPending {
+            Button {
+                interactiveSession.stop()
+            } label: {
+                Label(
+                    interactiveSession.isSSHStartPending
+                        ? language.localized("Cancel", "取消")
+                        : language.localized("Stop", "停止"),
+                    systemImage: "stop.fill"
+                )
+            }
+            .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+            .fixedSize()
+            .accessibilityLabel(
+                interactiveSession.isSSHStartPending
+                    ? language.localized("Cancel Connection", "取消连接")
+                    : language.localized("Stop", "停止")
+            )
+            .accessibilityIdentifier("terminal-stop-button")
+        } else {
+            Button {
+                start()
+            } label: {
+                Label(
+                    language.localized("Start", "启动"),
+                    systemImage: "play.fill"
+                )
+            }
+            .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+            .disabled(
+                kind == .ssh
+                    && (session.connectionType != .ssh
+                        || !session.isConnectable)
+            )
+            .fixedSize()
+            .accessibilityLabel(language.localized("Start", "启动"))
+            .accessibilityIdentifier("terminal-start-button")
+        }
+    }
+
+    private func start() {
+        switch kind {
+        case .ssh:
+            guard session.connectionType == .ssh else { return }
+            interactiveSession.startSSH(session: session)
+        case .localShell:
+            interactiveSession.startLocalShell()
+        }
+    }
+}
+
 private struct TerminalBlankPane: View {
     @Environment(\.appLanguage) private var language
 
     var body: some View {
-        Color(nsColor: TerminalCanvasView.backgroundColor)
+        Color(nsColor: SwiftTermPersistentSurface.darkBackgroundColor)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityLabel(language.localized("Blank terminal area", "空白终端区域"))
     }
@@ -5774,6 +6669,7 @@ private struct TerminalTabStrip: View {
                         TerminalTabChip(
                             title: title,
                             isSelected: workspace.selectedTabID == tab.id,
+                            isRunning: workspace.hasRunningProcesses(inTab: tab.id),
                             canClose: true,
                             onSelect: {
                                 workspace.selectedTabID = tab.id
@@ -5827,55 +6723,80 @@ private struct TerminalTabStrip: View {
     }
 }
 
-/// One terminal tab: the title fills the tab and the close button appears
-/// at the leading edge on hover or when the tab is selected.
+/// One terminal tab matching the Obsidian Slate Human Mode concept: green live
+/// indicator dot on running tabs, subtle close button on the trailing edge.
 private struct TerminalTabChip: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     let title: String
     let isSelected: Bool
+    let isRunning: Bool
     let canClose: Bool
     let onSelect: () -> Void
     let onClose: () -> Void
     @State private var isHovering = false
 
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
+
     var body: some View {
-        Button(action: onSelect) {
-            Text(title)
-                .font(.callout.weight(isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? .primary : .secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 24)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(title)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityValue(
-            isSelected
-                ? language.localized("Selected", "已选择")
-                : language.localized("Not selected", "未选择")
-        )
-        .overlay(alignment: .leading) {
+        HStack(spacing: 6) {
+            if isRunning {
+                Circle()
+                    .fill(palette.emeraldDot)
+                    .frame(width: 6.5, height: 6.5)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: "terminal")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.mutedText)
+                    .accessibilityHidden(true)
+            }
+
+            Button(action: onSelect) {
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? palette.primaryText : palette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(title)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityValue(
+                isSelected
+                    ? language.localized("Selected", "已选择")
+                    : language.localized("Not selected", "未选择")
+            )
+
             if canClose {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(palette.mutedText)
                         .frame(width: 16, height: 16)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 6)
+                .buttonStyle(.plain)
                 .opacity(isHovering || isSelected ? 1 : 0)
                 .help(language.localized("Close Tab", "关闭标签页"))
                 .accessibilityLabel(language.localized("Close tab", "关闭标签页"))
             }
         }
+        .padding(.horizontal, 10)
+        .frame(maxHeight: .infinity)
         .background {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.primary.opacity(isSelected ? 0.10 : (isHovering ? 0.05 : 0)))
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(
+                    isSelected
+                        ? palette.humanSelectedRow
+                        : (isHovering ? palette.buttonSurface.opacity(0.65) : .clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(isSelected ? palette.humanPillBorder.opacity(0.7) : .clear, lineWidth: 1)
+                )
         }
         .onHover { isHovering = $0 }
         .accessibilityElement(children: .contain)
@@ -5953,18 +6874,16 @@ private struct TerminalTabView: View {
         if pane.kind.isAvailable(for: session.connectionType) {
             if let processSession = workspace.processSession(for: pane) {
                 TerminalPaneView(
-                session: session,
-                kind: pane.kind,
-                mcpPaneName: pane.mcpName,
-                mcpPaneDisplayName: workspace.mcpDisplayName(for: pane, session: session),
-                setMCPPaneName: { workspace.setMCPName($0, for: pane.id) },
-                interactiveSession: processSession,
-                autoStart: autoStart && pane.kind == TerminalWorkspaceState.Kind.preferredTerminalKind(for: session),
-                swiftTermSurface: swiftTermSurface(for: pane),
-                isFocused: workspace.selectedPane?.id == pane.id,
-                onFocus: { [weak workspace] in
-                    workspace?.focusPane(id: pane.id)
-                }
+                    session: session,
+                    kind: pane.kind,
+                    showsSplitHeader: tab.panes.count > 1,
+                    interactiveSession: processSession,
+                    autoStart: autoStart && pane.kind == TerminalWorkspaceState.Kind.preferredTerminalKind(for: session),
+                    swiftTermSurface: swiftTermSurface(for: pane),
+                    isFocused: workspace.selectedPane?.id == pane.id,
+                    onFocus: { [weak workspace] in
+                        workspace?.focusPane(id: pane.id)
+                    }
                 )
                 .id(pane.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -5995,13 +6914,9 @@ private struct TerminalTabView: View {
     }
 
     private func swiftTermSurface(for pane: TerminalWorkspaceState.Pane) -> AnyObject? {
-        #if canImport(SwiftTerm)
-        return workspace.terminalSurface(for: pane) {
+        workspace.terminalSurface(for: pane) {
             SwiftTermPersistentSurface()
         }
-        #else
-        return nil
-        #endif
     }
 }
 
@@ -6012,6 +6927,8 @@ enum TerminalGridMetrics {
     static let preferredRows = 12
     static let approximateCellWidth: CGFloat = 8
     static let approximateCellHeight: CGFloat = 16
+    static let minimumLiveFrameWidth: CGFloat = 64
+    static let minimumLiveFrameHeight: CGFloat = 32
 
     static var minimumPixelSize: CGSize {
         CGSize(
@@ -6027,50 +6944,26 @@ enum TerminalGridMetrics {
         )
     }
 
-    static func clampedGrid(columns: Int, rows: Int) -> (columns: Int, rows: Int) {
-        (
-            columns: max(columns, minimumColumns),
-            rows: max(rows, minimumRows)
-        )
+    /// SwiftUI can momentarily lay representable terminal views out at zero or
+    /// sub-cell dimensions during tab/feature switches or split transitions.
+    static func isDegeneratePixelSize(_ size: CGSize) -> Bool {
+        !size.width.isFinite
+            || !size.height.isFinite
+            || size.width < minimumLiveFrameWidth
+            || size.height < minimumLiveFrameHeight
     }
 
-    static func clampedPixelSize(_ size: CGSize) -> CGSize {
-        CGSize(
-            width: max(size.width, minimumPixelSize.width),
-            height: max(size.height, minimumPixelSize.height)
-        )
-    }
-}
-
-enum TerminalFollowOutputPolicy {
-    static let bottomThreshold = 0.98
-
-    static func shouldFollowOutput(
-        currentlyFollowing: Bool,
-        canScroll: Bool,
-        scrollPosition: Double,
-        fedText: String,
-        isRefreshOnly: Bool = false
-    ) -> Bool {
-        guard shouldAutoScroll(after: fedText, isRefreshOnly: isRefreshOnly) else { return false }
-        return currentlyFollowing || !canScroll || scrollPosition >= bottomThreshold
-    }
-
-    static func shouldFollowAfterUserScroll(position: Double) -> Bool {
-        position >= bottomThreshold
-    }
-
-    static func shouldAutoScroll(after fedText: String, isRefreshOnly: Bool = false) -> Bool {
-        guard !fedText.isEmpty else { return false }
-        guard !isRefreshOnly else { return false }
-        if fedText.contains("\n") { return true }
-        return !fedText.contains("\r")
-    }
-}
-
-enum TerminalOutputFeedPolicy {
-    static func isRefreshOnly(_ fedText: String) -> Bool {
-        fedText.contains("\r") && !fedText.contains("\n")
+    /// Rejects transient collapsed SwiftUI frames once a terminal view already
+    /// has a valid layout, while preserving legitimate narrow split sizes so
+    /// SwiftTerm and the remote PTY never disagree on column counts.
+    static func resolvedLiveFrameSize(
+        _ proposed: CGSize,
+        current: CGSize
+    ) -> CGSize? {
+        if isDegeneratePixelSize(proposed) {
+            return isDegeneratePixelSize(current) ? preferredPixelSize : nil
+        }
+        return proposed
     }
 }
 
@@ -6090,16 +6983,13 @@ enum TerminalRightClickPolicy {
 }
 
 private struct TerminalPaneView: View {
-    @Environment(\.modelContext) private var modelContext
     @Environment(\.appLanguage) private var language
     @Environment(\.colorScheme) private var systemColorScheme
     @AppStorage(TerminalAppearanceSettings.fontSizeKey) private var terminalFontSize = TerminalAppearanceSettings.defaultFontSize
     @AppStorage(TerminalAppearanceSettings.colorSchemeKey) private var terminalColorSchemeRawValue = TerminalColorScheme.dark.rawValue
     let session: RemoteSession
     let kind: TerminalWorkspaceState.Kind
-    let mcpPaneName: String
-    let mcpPaneDisplayName: String
-    let setMCPPaneName: (String) -> Void
+    let showsSplitHeader: Bool
     @ObservedObject var interactiveSession: InteractiveProcessSession
     let autoStart: Bool
     let swiftTermSurface: AnyObject?
@@ -6109,62 +6999,60 @@ private struct TerminalPaneView: View {
     @State private var didAutoStart = false
     @State private var hasMeasuredTerminalGrid = false
     @State private var pendingAutoStartWorkItem: DispatchWorkItem?
-    @State private var mcpProfileSaveError = ""
-    @State private var isShowingMCPNamePrompt = false
-    @State private var pendingMCPPaneName = ""
-    @State private var didCopyMCPPaneName = false
+    @State private var gridColumns = 120
+    @State private var gridRows = 36
+
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: systemColorScheme) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            paneHeader
+        VStack(alignment: .leading, spacing: 0) {
+            if showsSplitHeader {
+                paneHeader
+                Divider().overlay(palette.hairline)
+            }
 
             if !interactiveSession.reconnectStatus.isBlank {
-                Label(interactiveSession.reconnectStatus, systemImage: "arrow.clockwise")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.clockwise")
+                        .foregroundStyle(palette.humanAccent)
+                    Text(interactiveSession.reconnectStatus)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondaryText)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(palette.subBarBackground)
             }
 
             if interactiveSession.isSSHStartPending,
                interactiveSession.pendingSSHCredentialPrompt == nil {
-                Label(
-                    language.localized(
-                        "Checking the local encrypted credential vault...",
-                        "正在检查本地加密密码库..."
-                    ),
-                    systemImage: "lock.shield"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-            }
-
-            if !mcpProfileSaveError.isBlank {
-                Label(mcpProfileSaveError, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 8)
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.shield")
+                        .foregroundStyle(palette.humanAccent)
+                    Text(
+                        language.localized(
+                            "Checking the local encrypted credential vault...",
+                            "正在检查本地加密密码库..."
+                        )
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondaryText)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(palette.subBarBackground)
             }
 
             if let recovery = interactiveSession.structuredCommandRecovery {
                 structuredCommandRecoveryBanner(recovery)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("terminal-structured-command-recovery-banner")
             }
 
-            if isPaneAuthorizedForMCPControl &&
-                !interactiveSession.requiresStructuredCommandRecovery {
-                Label(
-                    mcpControlStatusText,
-                    systemImage: "exclamationmark.shield.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 8)
-            }
-
-            #if canImport(SwiftTerm)
             SwiftTermPTYView(
                 transcript: interactiveSession.transcript,
                 isRunning: interactiveSession.isRunning,
@@ -6181,23 +7069,16 @@ private struct TerminalPaneView: View {
                     .usesDarkColors(systemScheme: systemColorScheme),
                 surface: swiftTermSurface as? SwiftTermPersistentSurface
             )
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.terminalCanvas)
             .accessibilityIdentifier("swiftterm-pty-view")
-            #else
-            TerminalPTYView(
-                transcript: interactiveSession.transcript,
-                isRunning: interactiveSession.isRunning,
-                isFocused: isFocused,
-                sendRaw: { interactiveSession.sendRaw($0) },
-                resize: { columns, rows in
-                    resizePTY(columns: columns, rows: rows)
-                },
-                onFocus: onFocus
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityIdentifier("terminal-pty-view")
-            #endif
+
+            Divider().overlay(palette.hairline)
+            humanTerminalStatusFooter
         }
+        .background(palette.terminalCanvas)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             guard autoStart,
@@ -6209,28 +7090,6 @@ private struct TerminalPaneView: View {
         .onDisappear {
             pendingAutoStartWorkItem?.cancel()
             pendingAutoStartWorkItem = nil
-        }
-        .alert(
-            language.localized("MCP Pane Name", "MCP 窗格名称"),
-            isPresented: $isShowingMCPNamePrompt
-        ) {
-            TextField(
-                language.localized("Name shown to AI tools", "显示给 AI 工具的名称"),
-                text: $pendingMCPPaneName
-            )
-            Button(language.localized("Save", "保存")) {
-                setMCPPaneName(pendingMCPPaneName)
-            }
-            Button(language.localized("Clear", "清除")) {
-                setMCPPaneName("")
-                pendingMCPPaneName = ""
-            }
-            Button(language.localized("Cancel", "取消"), role: .cancel) {}
-        } message: {
-            Text(language.localized(
-                "Use a short name like prod-root, build-shell, or logs-tail so AI tools can choose the right open terminal.",
-                "使用 prod-root、build-shell、logs-tail 这类短名称，方便 AI 工具选择正确的已打开终端。"
-            ))
         }
         .sheet(item: sshCredentialPromptBinding) { descriptor in
             SSHCredentialPromptSheet(
@@ -6285,8 +7144,70 @@ private struct TerminalPaneView: View {
         }
     }
 
-    /// One row above each pane: which pane is active, Multi-Exec readiness,
-    /// the pane's MCP menu and Start/Stop.
+    private var humanTerminalStatusFooter: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(interactiveSession.isRunning ? palette.emeraldDot : palette.mutedText)
+                    .frame(width: 6.5, height: 6.5)
+
+                Text(statusSummaryText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 8)
+
+            if interactiveSession.isRunning {
+                broadcastReadyToggle
+            }
+
+            Text("\(gridColumns) × \(gridRows) · UTF-8")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(palette.mutedText)
+
+            Text(language.localized("Human PTY · AI Isolated", "人工终端 · AI 已隔离"))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.secondaryText)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(palette.buttonSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .stroke(palette.hairline, lineWidth: 1)
+                )
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .background(palette.footerBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("human-terminal-status-footer")
+    }
+
+    private var statusSummaryText: String {
+        switch kind {
+        case .ssh:
+            let state = interactiveSession.isRunning
+                ? language.localized("SSH Connected", "SSH 已连接")
+                : (interactiveSession.isSSHStartPending
+                    ? language.localized("Connecting…", "正在连接…")
+                    : language.localized("Disconnected", "未连接"))
+            return "\(state) · \(session.localizedAddress(language: language))"
+        case .localShell:
+            let state = interactiveSession.isRunning
+                ? language.localized("Local Shell Active", "本地 Shell 运行中")
+                : language.localized("Local Shell Stopped", "本地 Shell 已停止")
+            return state
+        }
+    }
+
+    /// Shown only when a tab is split into multiple panes: active pane selector,
+    /// Multi-Exec readiness and per-pane Start/Stop. Strictly no MCP controls.
     private var paneHeader: some View {
         HStack(spacing: 8) {
             paneActivationButton
@@ -6294,17 +7215,13 @@ private struct TerminalPaneView: View {
 
             Spacer(minLength: 4)
 
-            if isMCPControllablePane {
-                broadcastReadyToggle
-                paneMCPMenu
-            }
-
             processControlButton
         }
         .controlSize(.small)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(palette.subBarBackground.opacity(0.7))
     }
 
     private var paneActivationButton: some View {
@@ -6346,106 +7263,43 @@ private struct TerminalPaneView: View {
     }
 
     private var broadcastReadyToggle: some View {
-        Toggle(isOn: broadcastReadyBinding) {
-            Label(
-                language.localized("Ready", "就绪"),
-                systemImage: interactiveSession.isBroadcastReady
-                    ? "checkmark.circle.fill"
-                    : "circle"
+        Button {
+            interactiveSession.setBroadcastReady(!interactiveSession.isBroadcastReady)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: interactiveSession.isBroadcastReady ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(language.localized("Ready", "就绪"))
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+            .foregroundStyle(interactiveSession.isBroadcastReady ? palette.amber : palette.secondaryText)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(interactiveSession.isBroadcastReady ? palette.amberPillFill : palette.buttonSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(
+                        interactiveSession.isBroadcastReady ? palette.amber.opacity(0.6) : palette.hairline,
+                        lineWidth: 1
+                    )
             )
         }
-        .toggleStyle(.button)
-        .tint(interactiveSession.isBroadcastReady ? .orange : .accentColor)
+        .buttonStyle(.plain)
         .disabled(!canChangeBroadcastReadiness)
         .help(broadcastReadyHelpText)
         .fixedSize()
         .accessibilityLabel(
             language.localized("Multi-Exec Ready", "批量执行就绪")
         )
+        .accessibilityValue(
+            interactiveSession.isBroadcastReady
+                ? language.localized("Ready", "已就绪")
+                : language.localized("Not ready", "未就绪")
+        )
         .accessibilityIdentifier("terminal-multi-exec-ready-toggle")
-    }
-
-    private var paneMCPMenu: some View {
-        Menu {
-            Text(language.localized(
-                "Name for AI tools: \(mcpPaneDisplayName)",
-                "AI 工具看到的名称：\(mcpPaneDisplayName)"
-            ))
-
-            Button {
-                beginRenamingMCPPane()
-            } label: {
-                Label(
-                    language.localized("Rename MCP Pane", "重命名 MCP 窗格"),
-                    systemImage: "tag"
-                )
-            }
-            .accessibilityIdentifier("terminal-mcp-pane-name-button")
-
-            Button {
-                copyMCPPaneDisplayName()
-            } label: {
-                Label(
-                    language.localized("Copy MCP Pane Name", "复制 MCP 窗格名称"),
-                    systemImage: didCopyMCPPaneName
-                        ? "checkmark"
-                        : "doc.on.doc"
-                )
-            }
-            .disabled(
-                mcpPaneDisplayName
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .isEmpty
-            )
-            .accessibilityIdentifier("terminal-mcp-pane-name-copy-button")
-
-            Divider()
-
-            Toggle(isOn: mcpProfileEnabledBinding) {
-                Label(
-                    language.localized("Enable MCP", "启用 MCP"),
-                    systemImage: "checkmark.shield"
-                )
-            }
-            .help(mcpProfileEnabledHelpText)
-            .accessibilityIdentifier("terminal-mcp-profile-enabled-toggle")
-
-            Toggle(isOn: persistentMCPProfileBinding) {
-                Label(
-                    language.localized("Persistent Control", "长期控制"),
-                    systemImage: "bolt.shield"
-                )
-            }
-            .disabled(!session.mcpEnabled)
-            .help(persistentMCPProfileHelpText)
-            .accessibilityIdentifier(
-                "terminal-mcp-persistent-control-toggle"
-            )
-
-            Toggle(isOn: mcpControlBinding) {
-                Label(
-                    language.localized("Pane Control", "本窗格控制"),
-                    systemImage: "exclamationmark.shield"
-                )
-            }
-            .disabled(
-                !session.mcpEnabled
-                    || !interactiveSession.isRunning
-                    || isPersistentMCPControlAllowed
-            )
-            .help(mcpControlHelpText)
-            .accessibilityIdentifier("terminal-mcp-control-toggle")
-        } label: {
-            Label("MCP", systemImage: mcpControlMenuSymbol)
-        }
-        .menuStyle(.button)
-        .fixedSize()
-        .help(mcpControlMenuHelpText)
-        .accessibilityLabel(language.localized(
-            "Pane Actions",
-            "窗格操作"
-        ))
-        .accessibilityIdentifier("terminal-pane-actions-menu")
     }
 
     @ViewBuilder
@@ -6517,17 +7371,6 @@ private struct TerminalPaneView: View {
         )
     }
 
-    private var isMCPControllablePane: Bool {
-        TerminalWorkspaceState.Kind.preferredTerminalKind(for: session) == kind
-    }
-
-    private var broadcastReadyBinding: Binding<Bool> {
-        Binding(
-            get: { interactiveSession.isBroadcastReady },
-            set: { interactiveSession.setBroadcastReady($0) }
-        )
-    }
-
     private var canChangeBroadcastReadiness: Bool {
         interactiveSession.isRunning &&
             interactiveSession.pendingSSHCredentialPrompt == nil &&
@@ -6547,76 +7390,6 @@ private struct TerminalPaneView: View {
         return language.localized(
             "Temporarily make this running pane selectable in Multi-Exec. Confirm that it is at a shell prompt. Readiness resets when the process stops or reconnects.",
             "临时允许在“批量执行”中选择这个运行中的窗格。请确认它当前位于 shell 提示符；进程停止或重连后会自动取消就绪。"
-        )
-    }
-
-    private var mcpProfileEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { isMCPControllablePane && session.mcpEnabled },
-            set: { setMCPProfileEnabled($0) }
-        )
-    }
-
-    private var persistentMCPProfileBinding: Binding<Bool> {
-        Binding(
-            get: { isMCPControllablePane && session.mcpEnabled && session.mcpAlwaysAllowTerminalControl },
-            set: { setPersistentMCPControl($0) }
-        )
-    }
-
-    private var mcpControlBinding: Binding<Bool> {
-        Binding(
-            get: { isPaneAuthorizedForMCPControl },
-            set: { newValue in
-                guard !isPersistentMCPControlAllowed else { return }
-                interactiveSession.setMCPControlEnabled(newValue && session.mcpEnabled)
-            }
-        )
-    }
-
-    private var isPersistentMCPControlAllowed: Bool {
-        session.mcpEnabled && session.mcpAlwaysAllowTerminalControl
-    }
-
-    private var isPaneAuthorizedForMCPControl: Bool {
-        isMCPControllablePane &&
-            session.mcpEnabled &&
-            interactiveSession.isRunning &&
-            (isPersistentMCPControlAllowed || interactiveSession.isMCPControlEnabled)
-    }
-
-    private var mcpControlMenuSymbol: String {
-        if interactiveSession.requiresStructuredCommandRecovery {
-            return "pause.circle.fill"
-        }
-        if isPaneAuthorizedForMCPControl {
-            return "exclamationmark.shield.fill"
-        }
-        if session.mcpEnabled {
-            return "checkmark.shield"
-        }
-        return "shield"
-    }
-
-    private var mcpControlMenuHelpText: String {
-        if interactiveSession.requiresStructuredCommandRecovery {
-            return language.localized(
-                "Automation is paused until you manually return this pane to a shell prompt and confirm recovery.",
-                "自动化已暂停；请先手动让此窗格回到 shell 提示符并确认恢复。"
-            )
-        }
-        if isPaneAuthorizedForMCPControl {
-            return mcpControlStatusText
-        }
-        if session.mcpEnabled {
-            return language.localized(
-                "MCP is enabled for this profile. Open this menu to manage persistent or pane-level control.",
-                "此配置已启用 MCP。打开此菜单可管理长期控制或本窗格控制。"
-            )
-        }
-        return language.localized(
-            "Open MCP controls for this terminal pane.",
-            "打开这个终端窗格的 MCP 控制。"
         )
     }
 
@@ -6648,8 +7421,8 @@ private struct TerminalPaneView: View {
     private var structuredCommandRecoveryMessage: some View {
         Label(
             language.localized(
-                "Automation paused after an interrupted command. Return this pane to a shell prompt before resuming.",
-                "命令中断后自动化已暂停。请先让此窗格返回 shell 提示符，再恢复自动化。"
+                "Automation paused after an interrupted command. Press Ctrl-C to return this pane to a shell prompt. If typing is invisible, click I’m at the prompt to restore input echo.",
+                "命令中断后自动化已暂停。请按 Ctrl-C 让此窗格返回 shell 提示符；若输入不回显，点击“已回到提示符”恢复输入回显。"
             ),
             systemImage: "exclamationmark.triangle.fill"
         )
@@ -6671,8 +7444,8 @@ private struct TerminalPaneView: View {
         .disabled(!interactiveSession.canConfirmStructuredCommandRecovery(id: recovery.id))
         .help(structuredCommandRecoveryHelp(recovery))
         .accessibilityLabel(language.localized(
-            "Confirm \(paneTitle) is back at the shell prompt and resume automation",
-            "确认 \(paneTitle) 已回到 shell 提示符并恢复自动化"
+            "Confirm \(paneTitle) is back at the shell prompt, restore input echo, and resume automation",
+            "确认 \(paneTitle) 已回到 shell 提示符、恢复输入回显并恢复自动化"
         ))
         .accessibilityIdentifier("terminal-structured-command-recovery-button")
     }
@@ -6713,146 +7486,6 @@ private struct TerminalPaneView: View {
         )
     }
 
-    private var mcpControlHelpText: String {
-        if isPersistentMCPControlAllowed {
-            switch session.connectionType {
-            case .ssh:
-                return language.localized(
-                    "MCP Control is always allowed for every running SSH terminal pane of this server in Server Properties.",
-                    "已在服务器属性中长期允许 MCP 控制此服务器的每个运行中 SSH 终端窗格。"
-                )
-            case .localShell:
-                return language.localized(
-                    "MCP Control is always allowed for every running Local Shell pane of this profile in Server Properties.",
-                    "已在服务器属性中长期允许 MCP 控制这个配置的每个运行中本地 Shell 窗格。"
-                )
-            case .macDesktop:
-                return language.localized("MCP control is unavailable for this Mac profile.", "此 Mac 配置尚未开放 MCP 控制。")
-            case .rdp:
-                #if ENABLE_RDP_2
-                return language.localized(
-                    "RDP desktop control uses a persistent per-client grant that remains valid until revoked.",
-                    "RDP 桌面控制使用按客户端独立保存的长期授权，直到主动撤销。"
-                )
-                #else
-                return language.localized(
-                    "MCP Control is not available for this profile type in this build.",
-                    "当前构建不为此配置类型提供 MCP 控制。"
-                )
-                #endif
-            }
-        }
-
-        return language.localized(
-            "Allow MCP tools to send queued commands to this exact terminal. If this shell is root, MCP commands run as root.",
-            "允许 MCP 工具向这个终端发送队列命令。如果该 shell 是 root，MCP 命令也会以 root 执行。"
-        )
-    }
-
-    private var mcpProfileEnabledHelpText: String {
-        switch session.connectionType {
-        case .ssh:
-            return language.localized(
-                "Syncs with Server Properties > AI / MCP Access > Enable MCP for this SSH server.",
-                "同步服务器属性 > AI / MCP 访问 > 为这台 SSH 服务器启用 MCP。"
-            )
-        case .localShell:
-            return language.localized(
-                "Syncs with Server Properties > AI / MCP Access > Enable MCP for this Local Shell.",
-                "同步服务器属性 > AI / MCP 访问 > 为这个本地 Shell 启用 MCP。"
-            )
-        case .macDesktop:
-            return language.localized("Mac desktop is configured in the Desktop workspace.", "在桌面工作区配置 Mac 桌面。")
-        case .rdp:
-            #if ENABLE_RDP_2
-            return language.localized(
-                "RDP desktop control uses Windows MCP tools and a persistent per-client grant managed from AI Access Management.",
-                "RDP 桌面控制使用 Windows MCP 工具，并通过“AI 访问管理”管理按客户端保存的长期授权。"
-            )
-            #else
-            return language.localized(
-                "This profile type is not included in the current App Store build.",
-                "当前 App Store 构建不包含此配置类型。"
-            )
-            #endif
-        }
-    }
-
-    private var persistentMCPProfileHelpText: String {
-        language.localized(
-            "Syncs with Server Properties > AI / MCP Access > Always allow MCP Control for all terminal sessions.",
-            "同步服务器属性 > AI / MCP 访问 > 长期允许 MCP 控制此服务器的所有终端会话。"
-        )
-    }
-
-    private var mcpControlStatusText: String {
-        if isPersistentMCPControlAllowed {
-            return language.localized(
-                "MCP can control this terminal as \(mcpPaneDisplayName) because this server allows persistent MCP Control.",
-                "MCP 可通过 \(mcpPaneDisplayName) 控制这个终端，因为此服务器已开启长期 MCP 控制。"
-            )
-        }
-
-        return language.localized(
-            "MCP can control this terminal as \(mcpPaneDisplayName), including a root shell.",
-            "MCP 可通过 \(mcpPaneDisplayName) 控制这个终端，包括 root shell。"
-        )
-    }
-
-    private func beginRenamingMCPPane() {
-        pendingMCPPaneName = mcpPaneName.trimmingCharacters(in: .whitespacesAndNewlines)
-        isShowingMCPNamePrompt = true
-    }
-
-    private func copyMCPPaneDisplayName() {
-        let name = mcpPaneDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(name, forType: .string)
-        didCopyMCPPaneName = true
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            didCopyMCPPaneName = false
-        }
-    }
-
-    private func setMCPProfileEnabled(_ isEnabled: Bool) {
-        guard isMCPControllablePane else { return }
-        guard session.mcpEnabled != isEnabled else { return }
-
-        session.mcpEnabled = isEnabled
-        if !isEnabled {
-            session.mcpAlwaysAllowTerminalControl = false
-            interactiveSession.setMCPControlEnabled(false)
-        }
-        saveMCPProfileSettings()
-    }
-
-    private func setPersistentMCPControl(_ isEnabled: Bool) {
-        guard isMCPControllablePane else { return }
-        guard session.mcpEnabled else { return }
-        guard session.mcpAlwaysAllowTerminalControl != isEnabled else { return }
-
-        session.mcpAlwaysAllowTerminalControl = isEnabled
-        saveMCPProfileSettings()
-    }
-
-    private func saveMCPProfileSettings() {
-        session.mcpUpdatedAt = Date()
-        session.updatedAt = Date()
-
-        do {
-            try modelContext.save()
-            mcpProfileSaveError = ""
-        } catch {
-            mcpProfileSaveError = language.localized(
-                "Failed to save MCP profile settings: \(error.localizedDescription)",
-                "保存 MCP 配置失败：\(error.localizedDescription)"
-            )
-        }
-    }
-
     private func start() {
         switch kind {
         case .ssh:
@@ -6864,15 +7497,14 @@ private struct TerminalPaneView: View {
     }
 
     private func resizePTY(columns: Int, rows: Int) {
-        let safeGrid = TerminalGridMetrics.clampedGrid(columns: columns, rows: rows)
-        let safeColumns = safeGrid.columns
-        let safeRows = safeGrid.rows
-        guard (1...Int(UInt16.max)).contains(safeColumns),
-              (1...Int(UInt16.max)).contains(safeRows) else {
+        guard (1...Int(UInt16.max)).contains(columns),
+              (1...Int(UInt16.max)).contains(rows) else {
             return
         }
         hasMeasuredTerminalGrid = true
-        interactiveSession.resize(columns: UInt16(safeColumns), rows: UInt16(safeRows))
+        gridColumns = columns
+        gridRows = rows
+        interactiveSession.resize(columns: UInt16(columns), rows: UInt16(rows))
         attemptPendingAutoStart()
     }
 
@@ -7046,7 +7678,7 @@ private struct SSHPasswordInputMetadata: View {
     }
 }
 
-private struct SSHCredentialPromptSheet: View {
+struct SSHCredentialPromptSheet: View {
     enum Purpose {
         case connect
         case test
@@ -7188,6 +7820,18 @@ private struct SSHCredentialPromptSheet: View {
                 "已保存的 SSH 密码被拒绝"
             )
         }
+        if descriptor.reason == .keyFileAuthenticationFailed {
+            return language.localized(
+                "SSH Key Was Rejected — Password Available",
+                "SSH 密钥被拒绝 — 可改用密码"
+            )
+        }
+        if descriptor.reason == .identityFileUnusable {
+            return language.localized(
+                "SSH Key File Cannot Be Used",
+                "SSH 私钥文件不可用"
+            )
+        }
         switch purpose {
         case .connect:
             return language.localized("SSH Password Required", "需要 SSH 密码")
@@ -7220,6 +7864,18 @@ private struct SSHCredentialPromptSheet: View {
                 return language.localized(
                     "SSH rejected password authentication after JTS Terminal supplied the saved credential. The saved password is still unchanged. Enter a replacement for this attempt only, overwrite it and reconnect, or use an SSH key or ssh-agent. If a replacement is also rejected, verify the username and server settings.",
                     "JTS Terminal 提交已保存凭据后，SSH 拒绝了密码认证。原密码仍保持不变。你可以输入新密码仅用于本次连接、覆盖保存后重新连接，或改用 SSH 密钥 / ssh-agent；如果新密码仍被拒绝，请检查用户名和服务器设置。"
+                )
+            }
+            if descriptor.reason == .keyFileAuthenticationFailed {
+                return language.localized(
+                    "JTS Terminal tried the private key configured in this profile and the server did not accept it. The exact ssh output is shown on the server panel below. Common causes are a key pair that does not match the instance (recreate the instance or re-import the public key), the wrong login user (Amazon Linux uses ec2-user, Ubuntu uses ubuntu, Debian uses admin), or a security group that blocks port 22. You can still enter a password for this attempt if the instance permits password login.",
+                    "JTS Terminal 已使用此配置中指定的私钥尝试连接，但服务器没有接受。下方服务器面板中保留了完整的 ssh 输出。常见原因是密钥对与该实例不匹配（需重建实例或重新导入公钥）、登录用户名错误（Amazon Linux 用 ec2-user、Ubuntu 用 ubuntu、Debian 用 admin），或安全组未放行 22 端口。如果该实例允许密码登录，你也可以在此输入密码再试一次。"
+                )
+            }
+            if descriptor.reason == .identityFileUnusable {
+                return language.localized(
+                    "The private key configured in this profile cannot be used by ssh, so no connection was attempted. Check the key file path and its permissions on the server panel, then fix the file or continue with a password. From a browser download, an AWS .pem file normally needs its permissions restricted to 600 before ssh will load it.",
+                    "此配置中指定的私钥无法被 ssh 使用，因此没有发起连接。请在服务器面板中检查私钥路径与文件权限，修正后再测试，或改用密码继续。从浏览器下载的 AWS .pem 通常需要先把权限收紧到 600，ssh 才会加载它。"
                 )
             }
             switch purpose {
@@ -7347,8 +8003,7 @@ private struct SSHCredentialPromptSheet: View {
     }
 }
 
-#if canImport(SwiftTerm)
-private struct SwiftTermPTYView: NSViewRepresentable {
+struct SwiftTermPTYView: NSViewRepresentable {
     let transcript: String
     let isRunning: Bool
     let isFocused: Bool
@@ -7359,6 +8014,7 @@ private struct SwiftTermPTYView: NSViewRepresentable {
     let fontSize: Double
     let usesDarkColors: Bool
     let surface: SwiftTermPersistentSurface?
+    var isInputLocked: Bool = false
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -7371,10 +8027,12 @@ private struct SwiftTermPTYView: NSViewRepresentable {
             sendRaw: sendRaw,
             resize: resize,
             copyMenuTitle: copyMenuTitle,
-            onFocus: onFocus
+            onFocus: onFocus,
+            isInputLocked: isInputLocked
         )
         terminalSurface.applyAppearance(fontSize: CGFloat(fontSize), usesDarkColors: usesDarkColors)
         terminalSurface.prepareForAttachment()
+        terminalSurface.syncObservedGridToHostAsync()
         terminalSurface.feed(transcript)
         return terminalView
     }
@@ -7385,18 +8043,20 @@ private struct SwiftTermPTYView: NSViewRepresentable {
             sendRaw: sendRaw,
             resize: resize,
             copyMenuTitle: copyMenuTitle,
-            onFocus: onFocus
+            onFocus: onFocus,
+            isInputLocked: isInputLocked
         )
         terminalSurface.applyAppearance(fontSize: CGFloat(fontSize), usesDarkColors: usesDarkColors)
         terminalSurface.prepareForAttachment()
         terminalSurface.feed(transcript)
 
-        if !isRunning || !isFocused {
+        if !isRunning || !isFocused || isInputLocked {
             context.coordinator.didFocusRunningSession = false
         }
 
         if isRunning,
            isFocused,
+           !isInputLocked,
            !context.coordinator.didFocusRunningSession,
            terminalView.window?.firstResponder !== terminalView {
             context.coordinator.didFocusRunningSession = true
@@ -7412,16 +8072,34 @@ private struct SwiftTermPTYView: NSViewRepresentable {
     }
 }
 
-private final class StableSwiftTermTerminalView: TerminalView {
+final class StableSwiftTermTerminalView: TerminalView {
     var copyMenuTitle = "Copy"
     var onFocus: () -> Void = {}
+    var onNonDegenerateFrameLayout: () -> Void = {}
+    var onLiveResizeEnded: () -> Void = {}
+    var isInputLocked = false
     private var focusEventMonitor: Any?
 
     override func setFrameSize(_ newSize: NSSize) {
         // SwiftUI can temporarily lay representable views out at near-zero width
-        // during tab/feature switches. Letting SwiftTerm accept that size reflows
-        // its local buffer into one or two columns before the remote PTY clamp runs.
-        super.setFrameSize(TerminalGridMetrics.clampedPixelSize(newSize))
+        // during tab/feature switches. Ignore degenerate collapsed frames once a
+        // valid layout exists so SwiftTerm neither reflows into tiny columns nor
+        // sends spurious SIGWINCH resizes to the remote shell.
+        guard let resolvedSize = TerminalGridMetrics.resolvedLiveFrameSize(
+            newSize,
+            current: frame.size
+        ) else {
+            return
+        }
+        super.setFrameSize(resolvedSize)
+        if !TerminalGridMetrics.isDegeneratePixelSize(newSize) {
+            onNonDegenerateFrameLayout()
+        }
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        onLiveResizeEnded()
     }
 
     override func viewDidMoveToWindow() {
@@ -7431,13 +8109,17 @@ private final class StableSwiftTermTerminalView: TerminalView {
 
     override func rightMouseDown(with event: NSEvent) {
         onFocus()
-        window?.makeFirstResponder(self)
+        if !isInputLocked {
+            window?.makeFirstResponder(self)
+        }
 
         switch TerminalRightClickPolicy.action(selectedText: getSelection()) {
         case .showCopyMenu:
             showCopyContextMenu(with: event)
         case .pasteClipboard:
-            paste(self)
+            if !isInputLocked {
+                paste(self)
+            }
         }
     }
 
@@ -7484,14 +8166,20 @@ private final class StableSwiftTermTerminalView: TerminalView {
     }
 }
 
-private final class SwiftTermPersistentSurface: NSObject, TerminalViewDelegate {
+final class SwiftTermPersistentSurface: NSObject, TerminalViewDelegate {
+    static let darkBackgroundColor = NSColor(red: 11.0 / 255.0, green: 13.0 / 255.0, blue: 18.0 / 255.0, alpha: 1)
+    static let liveResizeCoalesceInterval: TimeInterval = 0.08
+
     let terminalView: StableSwiftTermTerminalView
     private var sendRaw: (String) -> Void = { _ in }
     private var resize: (Int, Int) -> Void = { _, _ in }
+    private var isInputLocked = false
     private var transcriptTracker = TerminalTranscriptDeltaTracker()
     private var observedColumns = 0
     private var observedRows = 0
-    private var shouldFollowOutput = true
+    private var lastDeliveredColumns = 0
+    private var lastDeliveredRows = 0
+    private var pendingLiveResizeWorkItem: DispatchWorkItem?
     private var appliedFontSize: CGFloat = 13
     private var appliedDarkColors = true
 
@@ -7502,23 +8190,36 @@ private final class SwiftTermPersistentSurface: NSObject, TerminalViewDelegate {
         )
         super.init()
         terminalView.terminalDelegate = self
-        terminalView.nativeBackgroundColor = TerminalCanvasView.backgroundColor
+        terminalView.onNonDegenerateFrameLayout = { [weak self] in
+            self?.handleNonDegenerateFrameLayout()
+        }
+        terminalView.onLiveResizeEnded = { [weak self] in
+            self?.flushPendingLiveResize()
+        }
+        terminalView.nativeBackgroundColor = Self.darkBackgroundColor
         terminalView.nativeForegroundColor = NSColor(white: 0.92, alpha: 1)
         terminalView.caretColor = NSColor.controlAccentColor
         terminalView.allowMouseReporting = true
         terminalView.backspaceSendsControlH = false
     }
 
+    deinit {
+        pendingLiveResizeWorkItem?.cancel()
+    }
+
     func update(
         sendRaw: @escaping (String) -> Void,
         resize: @escaping (Int, Int) -> Void,
         copyMenuTitle: String,
-        onFocus: @escaping () -> Void
+        onFocus: @escaping () -> Void,
+        isInputLocked: Bool = false
     ) {
         self.sendRaw = sendRaw
         self.resize = resize
+        self.isInputLocked = isInputLocked
         terminalView.copyMenuTitle = copyMenuTitle
         terminalView.onFocus = onFocus
+        terminalView.isInputLocked = isInputLocked
     }
 
     /// Font size and colors from Settings > Terminal. Changes apply to the
@@ -7531,7 +8232,7 @@ private final class SwiftTermPersistentSurface: NSObject, TerminalViewDelegate {
         if usesDarkColors != appliedDarkColors {
             appliedDarkColors = usesDarkColors
             terminalView.nativeBackgroundColor = usesDarkColors
-                ? TerminalCanvasView.backgroundColor
+                ? Self.darkBackgroundColor
                 : NSColor(white: 1, alpha: 1)
             terminalView.nativeForegroundColor = usesDarkColors
                 ? NSColor(white: 0.92, alpha: 1)
@@ -7541,10 +8242,81 @@ private final class SwiftTermPersistentSurface: NSObject, TerminalViewDelegate {
     }
 
     func prepareForAttachment() {
-        let stableSize = TerminalGridMetrics.clampedPixelSize(terminalView.frame.size)
-        if terminalView.frame.size != stableSize {
-            terminalView.setFrameSize(stableSize)
+        guard TerminalGridMetrics.isDegeneratePixelSize(terminalView.frame.size) else {
+            return
         }
+        terminalView.setFrameSize(TerminalGridMetrics.preferredPixelSize)
+    }
+
+    /// When a persistent surface re-attaches to a freshly constructed SwiftUI
+    /// pane (for example after switching tabs or modes), push its already
+    /// measured grid back to the host view so footer dimensions and PTY state
+    /// stay synchronized even when the view frame itself did not change.
+    func syncObservedGridToHostAsync() {
+        guard observedColumns > 0, observedRows > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.observedColumns > 0,
+                  self.observedRows > 0 else {
+                return
+            }
+            let columns = self.observedColumns
+            let rows = self.observedRows
+            self.lastDeliveredColumns = columns
+            self.lastDeliveredRows = rows
+            self.resize(columns, rows)
+        }
+    }
+
+    var currentTerminalGridSize: (columns: Int, rows: Int) {
+        let terminal = terminalView.getTerminal()
+        return (columns: terminal.cols, rows: terminal.rows)
+    }
+
+    func flushPendingLiveResize() {
+        pendingLiveResizeWorkItem?.cancel()
+        pendingLiveResizeWorkItem = nil
+        guard observedColumns > 0, observedRows > 0 else { return }
+        deliverResizeIfNeeded(columns: observedColumns, rows: observedRows)
+    }
+
+    private func handleNonDegenerateFrameLayout() {
+        guard observedColumns == 0 || observedRows == 0 else { return }
+        let terminal = terminalView.getTerminal()
+        let columns = terminal.cols
+        let rows = terminal.rows
+        guard columns > 0, rows > 0 else { return }
+        observedColumns = columns
+        observedRows = rows
+        deliverResizeIfNeeded(columns: columns, rows: rows)
+    }
+
+    private func scheduleCoalescedLiveResize() {
+        pendingLiveResizeWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingLiveResizeWorkItem = nil
+            guard self.observedColumns > 0, self.observedRows > 0 else { return }
+            self.deliverResizeIfNeeded(
+                columns: self.observedColumns,
+                rows: self.observedRows
+            )
+        }
+        pendingLiveResizeWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.liveResizeCoalesceInterval,
+            execute: workItem
+        )
+    }
+
+    private func deliverResizeIfNeeded(columns: Int, rows: Int) {
+        guard columns > 0, rows > 0 else { return }
+        guard lastDeliveredColumns != columns || lastDeliveredRows != rows else {
+            return
+        }
+        lastDeliveredColumns = columns
+        lastDeliveredRows = rows
+        resize(columns, rows)
     }
 
     func feed(_ transcript: String) {
@@ -7579,27 +8351,30 @@ private final class SwiftTermPersistentSurface: NSObject, TerminalViewDelegate {
     }
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        guard !isInputLocked else { return }
         sendRaw(String(decoding: data, as: UTF8.self))
     }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         guard newCols > 0, newRows > 0 else { return }
-        let safeGrid = TerminalGridMetrics.clampedGrid(columns: newCols, rows: newRows)
-        let safeColumns = safeGrid.columns
-        let safeRows = safeGrid.rows
-        guard observedColumns != safeColumns || observedRows != safeRows else { return }
-        observedColumns = safeColumns
-        observedRows = safeRows
-        resize(safeColumns, safeRows)
+        guard observedColumns != newCols || observedRows != newRows else { return }
+        observedColumns = newCols
+        observedRows = newRows
+
+        if terminalView.inLiveResize {
+            scheduleCoalescedLiveResize()
+        } else {
+            pendingLiveResizeWorkItem?.cancel()
+            pendingLiveResizeWorkItem = nil
+            deliverResizeIfNeeded(columns: newCols, rows: newRows)
+        }
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {}
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
 
-    func scrolled(source: TerminalView, position: Double) {
-        shouldFollowOutput = TerminalFollowOutputPolicy.shouldFollowAfterUserScroll(position: position)
-    }
+    func scrolled(source: TerminalView, position: Double) {}
 
     func clipboardCopy(source: TerminalView, content: Data) {
         guard let text = String(data: content, encoding: .utf8) else { return }
@@ -7609,559 +8384,37 @@ private final class SwiftTermPersistentSurface: NSObject, TerminalViewDelegate {
 
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 }
-#endif
-
-private struct TerminalPTYView: NSViewRepresentable {
-    let transcript: String
-    let isRunning: Bool
-    let isFocused: Bool
-    let sendRaw: (String) -> Void
-    let resize: (Int, Int) -> Void
-    let onFocus: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let terminalView = TerminalCanvasView()
-        terminalView.isActivePane = isFocused
-        terminalView.onFocus = onFocus
-        terminalView.onTerminalInput = { value in
-            guard isRunning else { return }
-            sendRaw(value)
-        }
-
-        let scrollView = TerminalInputScrollView()
-        scrollView.terminalView = terminalView
-        scrollView.onFocus = onFocus
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = TerminalCanvasView.backgroundColor
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
-        scrollView.documentView = terminalView
-        scrollView.wantsLayer = true
-        scrollView.layer?.cornerRadius = 12
-        scrollView.layer?.masksToBounds = true
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let terminalView = scrollView.documentView as? TerminalCanvasView else { return }
-        terminalView.isActivePane = isFocused
-        terminalView.onFocus = onFocus
-        (scrollView as? TerminalInputScrollView)?.onFocus = onFocus
-        terminalView.onTerminalInput = { value in
-            guard isRunning else { return }
-            sendRaw(value)
-        }
-
-        let gridSize = terminalView.gridSize(for: scrollView.contentView.bounds.size)
-        if context.coordinator.observedColumns != gridSize.columns ||
-            context.coordinator.observedRows != gridSize.rows {
-            context.coordinator.observedColumns = gridSize.columns
-            context.coordinator.observedRows = gridSize.rows
-            resize(gridSize.columns, gridSize.rows)
-        }
-
-        let didUpdate = terminalView.updateTranscript(
-            transcript,
-            columns: gridSize.columns,
-            viewportWidth: scrollView.contentView.bounds.width
-        )
-        if didUpdate {
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: max(terminalView.bounds.height - scrollView.contentView.bounds.height, 0)))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-        }
-
-        if !isRunning || !isFocused {
-            context.coordinator.didFocusRunningSession = false
-        }
-
-        if isRunning,
-           isFocused,
-           !context.coordinator.didFocusRunningSession,
-           terminalView.window?.firstResponder !== terminalView {
-            context.coordinator.didFocusRunningSession = true
-            DispatchQueue.main.async {
-                terminalView.window?.makeFirstResponder(terminalView)
-            }
-        }
-    }
-
-    final class Coordinator {
-        var didFocusRunningSession = false
-        var observedColumns = 0
-        var observedRows = 0
-    }
-}
-
-private final class TerminalInputScrollView: NSScrollView {
-    weak var terminalView: TerminalCanvasView?
-    var onFocus: () -> Void = {}
-
-    override var acceptsFirstResponder: Bool { true }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onFocus()
-        if let terminalView {
-            window?.makeFirstResponder(terminalView)
-        } else {
-            window?.makeFirstResponder(self)
-        }
-        super.mouseDown(with: event)
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if let terminalView {
-            terminalView.keyDown(with: event)
-        } else {
-            super.keyDown(with: event)
-        }
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command),
-              event.charactersIgnoringModifiers?.lowercased() == "v",
-              let terminalView else {
-            return super.performKeyEquivalent(with: event)
-        }
-
-        terminalView.pasteFromClipboard()
-        return true
-    }
-}
-
-private final class TerminalCanvasView: NSView {
-    static let backgroundColor = NSColor(red: 0.03, green: 0.04, blue: 0.045, alpha: 1)
-
-    var onTerminalInput: ((String) -> Void)?
-    var onFocus: () -> Void = {}
-    var isActivePane = false
-
-    private let contentInset = NSSize(width: 14, height: 14)
-    private let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-    private let boldFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
-    private var renderedTranscript = ""
-    private var renderedColumns = 120
-    private var displayFrame = TerminalANSIParser.render("PTY-backed SSH session is stopped.", columns: 120)
-    private var lineHeight: CGFloat = 18
-    private var characterWidth: CGFloat = 8
-
-    override var acceptsFirstResponder: Bool { true }
-
-    override var canBecomeKeyView: Bool { true }
-
-    override var isFlipped: Bool { true }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.backgroundColor = Self.backgroundColor.cgColor
-        lineHeight = font.ascender - font.descender + font.leading + 3
-        characterWidth = NSString(string: "W").size(withAttributes: [.font: font]).width
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if isActivePane {
-            window?.makeFirstResponder(self)
-        }
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onFocus()
-        window?.makeFirstResponder(self)
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        onFocus()
-        window?.makeFirstResponder(self)
-        pasteFromClipboard()
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        let didBecomeFirstResponder = super.becomeFirstResponder()
-        if didBecomeFirstResponder {
-            onFocus()
-        }
-        return didBecomeFirstResponder
-    }
-
-    func updateTranscript(_ transcript: String, columns: Int, viewportWidth: CGFloat) -> Bool {
-        let terminalColumns = max(columns, 1)
-        let availableWidth = max(viewportWidth, 360)
-        let renderedFrame = TerminalANSIParser.render(transcript, columns: terminalColumns)
-        let requiredWidth = max(
-            availableWidth,
-            CGFloat(renderedFrame.maxColumnCount) * characterWidth + contentInset.width * 2
-        )
-
-        if transcript == renderedTranscript,
-           terminalColumns == renderedColumns,
-           abs(bounds.width - requiredWidth) < 1 {
-            return false
-        }
-
-        renderedTranscript = transcript
-        renderedColumns = terminalColumns
-        displayFrame = renderedFrame
-
-        let requiredHeight = max(
-            lineHeight * CGFloat(max(displayFrame.lines.count, 1)) + contentInset.height * 2,
-            220
-        )
-        frame = NSRect(x: 0, y: 0, width: requiredWidth, height: requiredHeight)
-        needsDisplay = true
-        return true
-    }
-
-    func gridSize(for viewportSize: NSSize) -> (columns: Int, rows: Int) {
-        let width = max(viewportSize.width - contentInset.width * 2, characterWidth)
-        let height = max(viewportSize.height - contentInset.height * 2, lineHeight)
-        let columns = max(Int(width / characterWidth), TerminalGridMetrics.minimumColumns)
-        let rows = max(Int(height / lineHeight), TerminalGridMetrics.minimumRows)
-        return (columns, rows)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        Self.backgroundColor.setFill()
-        dirtyRect.fill()
-
-        for (index, line) in displayFrame.lines.enumerated() {
-            let y = contentInset.height + CGFloat(index) * lineHeight
-            draw(line: line, at: NSPoint(x: contentInset.width, y: y))
-        }
-
-        if window?.firstResponder === self {
-            drawCursor()
-        }
-    }
-
-    private func draw(line: TerminalDisplayLine, at origin: NSPoint) {
-        var x = origin.x
-
-        for run in line.runs {
-            let width = CGFloat(run.text.count) * characterWidth
-            let style = resolvedStyle(run.style)
-
-            if let background = style.background {
-                background.setFill()
-                NSBezierPath(rect: NSRect(x: x, y: origin.y, width: width, height: lineHeight)).fill()
-            }
-
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: run.style.isBold ? boldFont : font,
-                .foregroundColor: style.foreground
-            ]
-            NSString(string: run.text).draw(at: origin.applying(CGAffineTransform(translationX: x - origin.x, y: 0)), withAttributes: attributes)
-            x += width
-        }
-    }
-
-    private func resolvedStyle(_ style: TerminalTextStyle) -> (foreground: NSColor, background: NSColor?) {
-        let defaultForeground = NSColor(white: style.isDim ? 0.66 : 0.91, alpha: 1)
-        let foreground = nsColor(for: style.foreground) ?? defaultForeground
-        let background = nsColor(for: style.background)
-
-        if style.isInverse {
-            return (background ?? Self.backgroundColor, foreground)
-        }
-
-        return (foreground, background)
-    }
-
-    private func nsColor(for color: TerminalANSIColor?) -> NSColor? {
-        guard let color else { return nil }
-
-        switch color {
-        case .basic(let index):
-            return basicANSIColor(index)
-        case .indexed(let index):
-            return indexedANSIColor(index)
-        case .rgb(let red, let green, let blue):
-            return NSColor(
-                calibratedRed: CGFloat(max(0, min(red, 255))) / 255,
-                green: CGFloat(max(0, min(green, 255))) / 255,
-                blue: CGFloat(max(0, min(blue, 255))) / 255,
-                alpha: 1
-            )
-        }
-    }
-
-    private func basicANSIColor(_ index: Int) -> NSColor {
-        let palette: [NSColor] = [
-            NSColor(calibratedRed: 0.11, green: 0.13, blue: 0.15, alpha: 1),
-            NSColor(calibratedRed: 0.86, green: 0.20, blue: 0.22, alpha: 1),
-            NSColor(calibratedRed: 0.28, green: 0.74, blue: 0.36, alpha: 1),
-            NSColor(calibratedRed: 0.91, green: 0.71, blue: 0.25, alpha: 1),
-            NSColor(calibratedRed: 0.24, green: 0.52, blue: 0.96, alpha: 1),
-            NSColor(calibratedRed: 0.70, green: 0.42, blue: 0.91, alpha: 1),
-            NSColor(calibratedRed: 0.14, green: 0.74, blue: 0.78, alpha: 1),
-            NSColor(calibratedWhite: 0.82, alpha: 1),
-            NSColor(calibratedWhite: 0.46, alpha: 1),
-            NSColor(calibratedRed: 1.00, green: 0.37, blue: 0.38, alpha: 1),
-            NSColor(calibratedRed: 0.48, green: 0.91, blue: 0.53, alpha: 1),
-            NSColor(calibratedRed: 1.00, green: 0.84, blue: 0.39, alpha: 1),
-            NSColor(calibratedRed: 0.44, green: 0.67, blue: 1.00, alpha: 1),
-            NSColor(calibratedRed: 0.85, green: 0.58, blue: 1.00, alpha: 1),
-            NSColor(calibratedRed: 0.31, green: 0.90, blue: 0.93, alpha: 1),
-            NSColor(calibratedWhite: 0.95, alpha: 1)
-        ]
-
-        return palette[max(0, min(index, palette.count - 1))]
-    }
-
-    private func indexedANSIColor(_ index: Int) -> NSColor {
-        if index < 16 {
-            return basicANSIColor(index)
-        }
-
-        if index >= 16, index <= 231 {
-            let offset = index - 16
-            let red = offset / 36
-            let green = (offset % 36) / 6
-            let blue = offset % 6
-
-            func component(_ value: Int) -> CGFloat {
-                value == 0 ? 0 : CGFloat(55 + value * 40) / 255
-            }
-
-            return NSColor(
-                calibratedRed: component(red),
-                green: component(green),
-                blue: component(blue),
-                alpha: 1
-            )
-        }
-
-        let clampedIndex = max(232, min(index, 255))
-        let gray = CGFloat(8 + (clampedIndex - 232) * 10) / 255
-        return NSColor(calibratedWhite: gray, alpha: 1)
-    }
-
-    private func drawCursor() {
-        let x = contentInset.width + CGFloat(displayFrame.cursorColumn) * characterWidth
-        let y = contentInset.height + CGFloat(max(displayFrame.cursorRow, 0)) * lineHeight + 2
-        NSColor.controlAccentColor.setFill()
-        NSBezierPath(rect: NSRect(x: x, y: y, width: max(characterWidth * 0.9, 7), height: lineHeight - 4)).fill()
-    }
-
-    override func keyDown(with event: NSEvent) {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        if modifiers.contains(.command) {
-            if event.charactersIgnoringModifiers?.lowercased() == "v" {
-                pasteFromClipboard()
-            } else {
-                super.keyDown(with: event)
-            }
-            return
-        }
-
-        if let sequence = terminalSequence(for: event) {
-            onTerminalInput?(sequence)
-            return
-        }
-
-        if modifiers.contains(.control),
-           let controlSequence = controlSequence(for: event) {
-            onTerminalInput?(controlSequence)
-            return
-        }
-
-        if modifiers.contains(.option),
-           let characters = event.charactersIgnoringModifiers,
-           !characters.isEmpty {
-            onTerminalInput?("\u{1b}\(characters)")
-            return
-        }
-
-        if let characters = event.characters, !characters.isEmpty {
-            onTerminalInput?(characters)
-        }
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command),
-              event.charactersIgnoringModifiers?.lowercased() == "v" else {
-            return super.performKeyEquivalent(with: event)
-        }
-
-        pasteFromClipboard()
-        return true
-    }
-
-    func pasteFromClipboard() {
-        guard let value = NSPasteboard.general.string(forType: .string),
-              !value.isEmpty else {
-            return
-        }
-
-        let normalized = value.replacingOccurrences(of: "\n", with: "\r")
-        onTerminalInput?(normalized)
-    }
-
-    private func controlSequence(for event: NSEvent) -> String? {
-        guard let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first,
-              scalar.isASCII else {
-            return nil
-        }
-
-        let value = UInt8(scalar.value)
-        if value >= 64, value <= 95 {
-            return String(UnicodeScalar(value & 0x1f))
-        }
-
-        let uppercase = UInt8(Unicode.Scalar(String(scalar).uppercased())?.value ?? 0)
-        guard uppercase >= 64, uppercase <= 95 else { return nil }
-        return String(UnicodeScalar(uppercase & 0x1f))
-    }
-
-    private func terminalSequence(for event: NSEvent) -> String? {
-        switch event.keyCode {
-        case 36, 76:
-            return "\r"
-        case 48:
-            return "\t"
-        case 51:
-            return "\u{7f}"
-        case 53:
-            return "\u{1b}"
-        case 115:
-            return "\u{1b}[1~"
-        case 117:
-            return "\u{1b}[3~"
-        case 119:
-            return "\u{1b}[4~"
-        case 121:
-            return "\u{1b}[6~"
-        case 123:
-            return "\u{1b}[D"
-        case 124:
-            return "\u{1b}[C"
-        case 125:
-            return "\u{1b}[B"
-        case 126:
-            return "\u{1b}[A"
-        default:
-            return nil
-        }
-    }
-}
-
-private enum TerminalDisplaySanitizer {
-    static func clean(_ text: String) -> String {
-        var result = ""
-        var index = text.startIndex
-
-        while index < text.endIndex {
-            let character = text[index]
-
-            if character == "\u{001B}" {
-                index = skipEscapeSequence(in: text, from: index)
-                continue
-            }
-
-            if character == "\u{0008}" {
-                if !result.isEmpty {
-                    result.removeLast()
-                }
-                index = text.index(after: index)
-                continue
-            }
-
-            if character == "\r" {
-                let next = text.index(after: index)
-                if next < text.endIndex, text[next] == "\n" {
-                    index = next
-                } else {
-                    result.append("\n")
-                }
-                index = text.index(after: index)
-                continue
-            }
-
-            if character == "\u{0007}" {
-                index = text.index(after: index)
-                continue
-            }
-
-            result.append(character)
-            index = text.index(after: index)
-        }
-
-        return result
-    }
-
-    private static func skipEscapeSequence(in text: String, from start: String.Index) -> String.Index {
-        var index = text.index(after: start)
-        guard index < text.endIndex else { return index }
-
-        switch text[index] {
-        case "[":
-            index = text.index(after: index)
-            while index < text.endIndex {
-                let scalar = text[index].unicodeScalars.first?.value ?? 0
-                index = text.index(after: index)
-                if scalar >= 0x40, scalar <= 0x7e {
-                    break
-                }
-            }
-            return index
-        case "]":
-            index = text.index(after: index)
-            while index < text.endIndex {
-                if text[index] == "\u{0007}" {
-                    return text.index(after: index)
-                }
-                if text[index] == "\u{001B}" {
-                    let next = text.index(after: index)
-                    if next < text.endIndex, text[next] == "\\" {
-                        return text.index(after: next)
-                    }
-                }
-                index = text.index(after: index)
-            }
-            return index
-        case "(", ")", "*", "+", "-", ".", "/":
-            return text.index(index, offsetBy: 2, limitedBy: text.endIndex) ?? text.endIndex
-        default:
-            return text.index(after: index)
-        }
-    }
-}
 
 private struct EmptyWorkspace: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     let addSession: () -> Void
 
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
+
     var body: some View {
-        ContentUnavailableView {
-            Label(language.localized("No Server Selected", "未选择服务器"), systemImage: "server.rack")
-        } description: {
+        VStack(spacing: 12) {
+            Image(systemName: "server.rack")
+                .font(.system(size: 30))
+                .foregroundStyle(palette.mutedText)
+            Text(language.localized("No Server Selected", "未选择服务器"))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(palette.primaryText)
             Text(language.localized(
                 "Add an SSH server, a Local Shell or a remote desktop to get started.",
                 "添加 SSH 服务器、本地 Shell 或远程桌面即可开始。"
             ))
-        } actions: {
+            .font(.system(size: 12.5))
+            .foregroundStyle(palette.secondaryText)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 340)
+
             Button(language.localized("Add Server", "添加服务器"), action: addSession)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                .padding(.top, 4)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.terminalCanvas)
         .accessibilityIdentifier("empty-workspace-content")
     }
 }

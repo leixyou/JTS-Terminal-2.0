@@ -8,9 +8,7 @@
 import Combine
 import Darwin
 import Foundation
-#if canImport(SwiftTerm)
 import SwiftTerm
-#endif
 
 @MainActor
 final class InteractiveProcessSession: ObservableObject {
@@ -175,6 +173,7 @@ final class InteractiveProcessSession: ObservableObject {
         private static let trailingCharacterLimit = 8_192
 
         let commandID: UUID
+        let label: String
         let startSentinel: String
         let endSentinel: String
         let maximumCaptureCharacters: Int
@@ -416,7 +415,19 @@ final class InteractiveProcessSession: ObservableObject {
             pendingSSHStartTask = nil
 
             guard let storedSecret, !storedSecret.isEmpty else {
-                pendingSSHCredentialPrompt = descriptor
+                // A profile that names a private key is key-authenticated by
+                // construction. Open the terminal on that key instead of
+                // stopping at a password sheet the profile never had. A key
+                // ssh would discard locally still gets the explicit prompt so
+                // the reason is visible before any handshake.
+                if snapshot.hasExplicitIdentityFile,
+                   !SSHIdentityFileInspector
+                    .inspect(storedPath: snapshot.identityFile)
+                    .blocksKeyAuthentication {
+                    continueSSHWithKeyOrAgent(requestID: requestID)
+                } else {
+                    pendingSSHCredentialPrompt = descriptor
+                }
                 return
             }
 
@@ -925,8 +936,10 @@ final class InteractiveProcessSession: ObservableObject {
     }
 
     func resize(columns: UInt16 = 120, rows: UInt16 = 32) {
+        let sizeChanged = desiredColumns != columns || desiredRows != rows
         desiredColumns = columns
         desiredRows = rows
+        guard sizeChanged else { return }
         backend?.resize(columns: columns, rows: rows)
     }
 
@@ -955,8 +968,15 @@ final class InteractiveProcessSession: ObservableObject {
         }
         structuredCommandRecovery = nil
         recentOutputForPrompt = ""
+        // The user has asserted that this pane is back at a shell prompt.
+        // A foreground program may have consumed the automatic echo restore
+        // while it still owned the shell, so restore echo again here. The
+        // interrupt also clears any half-typed or still-active prompt before
+        // the restore line reaches the shell.
+        backend?.send("\u{3}")
+        backend?.send("stty echo 2>/dev/null || true\r")
         appendSessionMessage(
-            "Terminal automation resumed after the user confirmed this pane is back at a shell prompt."
+            "Terminal automation resumed after the user confirmed this pane is back at a shell prompt. Terminal input echo restore requested."
         )
         return true
     }
@@ -1479,6 +1499,7 @@ final class InteractiveProcessSession: ObservableObject {
         let started = Date()
         mcpDisplaySuppression = MCPDisplaySuppression(
             commandID: commandID,
+            label: origin.isMCP ? "JTS MCP" : "JTS Multi-Exec",
             startSentinel: startSentinel,
             endSentinel: endSentinel,
             maximumCaptureCharacters: max(request.maxOutputBytes + 65_536, 131_072),
@@ -1550,17 +1571,21 @@ final class InteractiveProcessSession: ObservableObject {
                     parsed.stdout,
                     maxBytes: request.maxOutputBytes
                 )
+                let durationMs = Int(Date().timeIntervalSince(started) * 1000)
                 completeStructuredCommandCapture(
                     commandID: commandID,
+                    exitCode: parsed.exitCode,
+                    durationMs: durationMs,
                     output: parsed.stdout,
                     captureWasTruncated: parsed.captureWasTruncated
                 )
                 didReturnToShellPrompt = true
                 return TerminalMCPCommandResult(
+                    requestID: commandID,
                     exitCode: parsed.exitCode,
                     stdout: output.text,
                     truncated: output.truncated || parsed.captureWasTruncated,
-                    durationMs: Int(Date().timeIntervalSince(started) * 1000),
+                    durationMs: durationMs,
                     timedOut: false,
                     didWriteCommandBytes: didWriteCommandBytes
                 )
@@ -1582,6 +1607,11 @@ final class InteractiveProcessSession: ObservableObject {
             didWriteCommandBytes: didWriteCommandBytes
         )
         backend?.send("\u{3}")
+        // Give the interrupt time to return the shell to its prompt before the
+        // echo restore is queued. Sending both in the same instant can let a
+        // foreground program consume the restore line as its own stdin, which
+        // leaves the pane non-echoing after manual control resumes.
+        try? await Task.sleep(for: .milliseconds(150))
         restoreMCPInputEchoIfNeeded(
             commandID: commandID,
             expectedLaunchID: expectedLaunchID,
@@ -1611,6 +1641,7 @@ final class InteractiveProcessSession: ObservableObject {
             reason: .timedOut
         )
         return TerminalMCPCommandResult(
+            requestID: commandID,
             exitCode: -1,
             stdout: limitedTimedOutOutput.text,
             truncated: limitedTimedOutOutput.truncated || timedOutOutput.captureWasTruncated,
@@ -1814,6 +1845,8 @@ final class InteractiveProcessSession: ObservableObject {
 
     private func completeStructuredCommandCapture(
         commandID: UUID,
+        exitCode: Int,
+        durationMs: Int,
         output: String,
         captureWasTruncated: Bool
     ) {
@@ -1826,7 +1859,13 @@ final class InteractiveProcessSession: ObservableObject {
             if !transcriptEndsWithLineBreak {
                 transcript += "\r\n"
             }
+            let displayID = String(commandID.uuidString.prefix(8)).lowercased()
+            transcript += "[\(suppression.label) \(displayID)] start\r\n"
             transcript += output
+            if !output.hasSuffix("\n") && !output.hasSuffix("\r") {
+                transcript += "\r\n"
+            }
+            transcript += "[\(suppression.label) \(displayID)] exit \(exitCode) · \(durationMs) ms\r\n"
             if captureWasTruncated {
                 appendSessionMessage("Terminal command display output was truncated.")
             }
@@ -1886,9 +1925,11 @@ final class InteractiveProcessSession: ObservableObject {
         commandID: UUID,
         message: String
     ) {
-        guard mcpDisplaySuppression?.commandID == commandID else { return }
+        guard let suppression = mcpDisplaySuppression,
+              suppression.commandID == commandID else { return }
         mcpDisplaySuppression = nil
-        appendSessionMessage(message)
+        let displayID = String(commandID.uuidString.prefix(8)).lowercased()
+        appendSessionMessage("[\(suppression.label) \(displayID)] \(message)")
     }
 
     private var transcriptEndsWithLineBreak: Bool {
@@ -2477,13 +2518,16 @@ struct LocalShellLaunchConfiguration: Equatable {
     var arguments: [String]
     var label: String
 
-    static func resolved(environment: [String: String] = ProcessInfo.processInfo.environment) -> LocalShellLaunchConfiguration {
+    static func resolved(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
+    ) -> LocalShellLaunchConfiguration {
         let trimmedShell = environment["SHELL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let shell = trimmedShell.isEmpty ? "/bin/zsh" : trimmedShell
         // App Sandbox can deny TIOCSCTTY. zsh otherwise prints a job-control
         // warning before the first prompt; disable monitor mode explicitly
-        // while preserving the interactive shell experience.
-        let arguments = URL(fileURLWithPath: shell).lastPathComponent == "zsh"
+        // inside App Sandbox while keeping native job control in direct builds.
+        let arguments = URL(fileURLWithPath: shell).lastPathComponent == "zsh" && isSandboxed
             ? ["+m", "-i"]
             : ["-i"]
         return LocalShellLaunchConfiguration(
@@ -2517,11 +2561,7 @@ private protocol TerminalProcessBackend: AnyObject {
 
 private enum TerminalProcessBackendFactory {
     static func makeBackend() -> TerminalProcessBackend {
-        #if canImport(SwiftTerm)
-        return OrderedPTYProcessBackend()
-        #else
-        return DarwinPTYProcessBackend()
-        #endif
+        OrderedPTYProcessBackend()
     }
 }
 
@@ -2571,12 +2611,20 @@ private enum TerminalProcessBackendError: LocalizedError {
     }
 }
 
-enum SSHPTYTerminalMode {
-    static func requiresRawPreconfiguration(
+nonisolated enum SSHPTYTerminalMode {
+    /// Interactive `/usr/bin/ssh` inside App Sandbox cannot transition its
+    /// slave TTY via `TCSADRAIN` (`TIOCSETAW`), while preconfiguring raw mode
+    /// before `exec` causes OpenSSH's `ssh_tty_make_modes` to transmit raw
+    /// flags (`-opost -icanon -echo -isig -icrnl`) to the remote PTY and break
+    /// remote line endings/signals. Defer the parent-side `TCSANOW` transition
+    /// until OpenSSH confirms PTY allocation.
+    static func requiresDeferredSandboxRawMode(
         for executable: String,
-        arguments: [String]
+        arguments: [String],
+        isSandboxed: Bool = AppSandboxRuntime.isSandboxed
     ) -> Bool {
-        guard URL(fileURLWithPath: executable).standardizedFileURL.path == "/usr/bin/ssh",
+        guard isSandboxed,
+              URL(fileURLWithPath: executable).standardizedFileURL.path == "/usr/bin/ssh",
               let optionTerminator = arguments.firstIndex(of: "--") else {
             return false
         }
@@ -2588,10 +2636,10 @@ enum SSHPTYTerminalMode {
     }
 
     /// The App Sandbox permits the parent to configure the PTY master with
-    /// `TCSANOW`, but denies OpenSSH's later `TCSADRAIN` (`TIOCSETAW`) call in
-    /// the inherited child sandbox. Establish the same raw byte-stream mode
-    /// before exec so keyboard input remains interactive instead of falling
-    /// back to canonical, locally echoed lines.
+    /// `TCSANOW`, but denies OpenSSH's `TCSADRAIN` (`TIOCSETAW`) call in the
+    /// inherited child sandbox. Apply the exact OpenSSH `enter_raw_mode` flags
+    /// on the master descriptor once OpenSSH has already sent `pty-req` with
+    /// cooked terminal modes.
     static func configureRawMode(on masterDescriptor: Int32) throws {
         guard masterDescriptor >= 0 else {
             throw TerminalProcessBackendError.launchFailed(
@@ -2638,6 +2686,313 @@ enum SSHPTYTerminalMode {
             throw TerminalProcessBackendError.launchFailed(
                 "The SSH PTY did not retain the required raw input mode."
             )
+        }
+    }
+}
+
+/// Parses OpenSSH `-E` diagnostic output so sandboxed interactive sessions can
+/// transition the local PTY master to raw mode strictly after OpenSSH encodes
+/// cooked terminal modes into `pty-req`, while forwarding all user-visible
+/// warnings and errors verbatim and suppressing `debug[123]:` lines.
+nonisolated struct SSHPTYDiagnosticLogParser {
+    struct StepResult: Equatable {
+        var forwardedOutput: [UInt8] = []
+        var shouldEnterRawMode = false
+    }
+
+    private var pendingLineBytes: [UInt8] = []
+    private var sawPTYAllocationFailure = false
+    private var didRequestRawMode = false
+
+    mutating func consume(_ bytes: ArraySlice<UInt8>) -> StepResult {
+        consume(Array(bytes))
+    }
+
+    mutating func consume(_ bytes: [UInt8]) -> StepResult {
+        var result = StepResult()
+        for byte in bytes {
+            if byte == 0x0A {
+                processCompletedLine(pendingLineBytes, into: &result)
+                pendingLineBytes.removeAll(keepingCapacity: true)
+            } else {
+                pendingLineBytes.append(byte)
+            }
+        }
+        return result
+    }
+
+    mutating func finish() -> StepResult {
+        var result = StepResult()
+        guard !pendingLineBytes.isEmpty else { return result }
+        processCompletedLine(pendingLineBytes, into: &result)
+        pendingLineBytes.removeAll(keepingCapacity: false)
+        return result
+    }
+
+    private mutating func processCompletedLine(
+        _ rawLineBytes: [UInt8],
+        into result: inout StepResult
+    ) {
+        var trimmedBytes = rawLineBytes
+        while trimmedBytes.last == 0x0D {
+            trimmedBytes.removeLast()
+        }
+
+        let line = String(decoding: trimmedBytes, as: UTF8.self)
+        if Self.isDebugLine(line) {
+            if !didRequestRawMode,
+               Self.isRawModeReadinessLine(
+                   line,
+                   sawPTYAllocationFailure: sawPTYAllocationFailure
+               ) {
+                didRequestRawMode = true
+                result.shouldEnterRawMode = true
+            }
+            return
+        }
+
+        if line.contains("PTY allocation request failed") {
+            sawPTYAllocationFailure = true
+        }
+
+        result.forwardedOutput.append(contentsOf: trimmedBytes)
+        result.forwardedOutput.append(contentsOf: [0x0D, 0x0A])
+    }
+
+    private static func isDebugLine(_ line: String) -> Bool {
+        line.hasPrefix("debug1: ")
+            || line.hasPrefix("debug2: ")
+            || line.hasPrefix("debug3: ")
+            || line.hasPrefix("debug: ")
+    }
+
+    private static func isRawModeReadinessLine(
+        _ line: String,
+        sawPTYAllocationFailure: Bool
+    ) -> Bool {
+        if line.contains("PTY allocation request accepted on channel ") {
+            return true
+        }
+        if !sawPTYAllocationFailure,
+           line.contains("shell request accepted on channel ") {
+            return true
+        }
+        if line.contains("master session id: ") {
+            return true
+        }
+        return false
+    }
+}
+
+/// Private FIFO-backed OpenSSH `-E` log reader used exclusively for sandboxed
+/// interactive `/usr/bin/ssh` sessions. Opening the FIFO read-write before
+/// launching `ssh` guarantees OpenSSH never blocks on `open(O_WRONLY)`, while
+/// continuous background draining prevents pipe backpressure during long runs.
+nonisolated final class SSHPTYDiagnosticLogMonitor: @unchecked Sendable {
+    let directoryURL: URL
+    let fifoURL: URL
+
+    private let readQueue = DispatchQueue(
+        label: "com.lljts.JTSTerminal.ssh-pty-log-monitor",
+        qos: .userInitiated
+    )
+    private let lock = NSLock()
+    private var fileDescriptor: Int32
+    private var readSource: DispatchSourceRead?
+    private var didStart = false
+    private var isClosed = false
+    private var parser = SSHPTYDiagnosticLogParser()
+    private var pendingForwardedChunks: [[UInt8]] = []
+    private var drainScheduled = false
+    private let onReadyForRawMode: @Sendable () -> Void
+    private let onForwardedOutput: @MainActor ([UInt8]) -> Void
+
+    static func injectedSSHArguments(
+        for arguments: [String],
+        logFilePath: String
+    ) -> [String] {
+        guard arguments.contains("--") else { return arguments }
+        return ["-o", "LogLevel=DEBUG2", "-E", logFilePath] + arguments
+    }
+
+    init(
+        baseDirectory: URL = FileManager.default.temporaryDirectory,
+        onReadyForRawMode: @escaping @Sendable () -> Void,
+        onForwardedOutput: @escaping @MainActor ([UInt8]) -> Void
+    ) throws {
+        let dirURL = baseDirectory.appendingPathComponent(
+            "jts-ssh-pty-log-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: dirURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        let pipeURL = dirURL.appendingPathComponent("ssh-pty.fifo", isDirectory: false)
+        let fifoResult = pipeURL.path.withCString { path in
+            Darwin.mkfifo(path, 0o600)
+        }
+        guard fifoResult == 0 else {
+            let reason = String(cString: strerror(errno))
+            try? FileManager.default.removeItem(at: dirURL)
+            throw TerminalProcessBackendError.launchFailed(
+                "Could not create the private SSH PTY diagnostic channel: \(reason)."
+            )
+        }
+
+        let fd = pipeURL.path.withCString { path in
+            Darwin.open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        }
+        guard fd >= 0 else {
+            let reason = String(cString: strerror(errno))
+            try? FileManager.default.removeItem(at: dirURL)
+            throw TerminalProcessBackendError.launchFailed(
+                "Could not open the private SSH PTY diagnostic channel: \(reason)."
+            )
+        }
+
+        self.directoryURL = dirURL
+        self.fifoURL = pipeURL
+        self.fileDescriptor = fd
+        self.onReadyForRawMode = onReadyForRawMode
+        self.onForwardedOutput = onForwardedOutput
+
+        let source = DispatchSource.makeReadSource(
+            fileDescriptor: fd,
+            queue: readQueue
+        )
+        source.setEventHandler { [weak self] in
+            self?.handleReadableEvent()
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        self.readSource = source
+    }
+
+    deinit {
+        _ = drainAndClose()
+    }
+
+    func start() {
+        let sourceToResume: DispatchSourceRead? = lock.withLock {
+            guard !isClosed, !didStart else { return nil }
+            didStart = true
+            return readSource
+        }
+        sourceToResume?.resume()
+    }
+
+    @discardableResult
+    func drainAndClose() -> [[UInt8]] {
+        let outcome: (
+            remainingChunks: [[UInt8]],
+            sourceToCancel: DispatchSourceRead?,
+            wasStarted: Bool,
+            unownedDescriptor: Int32,
+            shouldTriggerRawMode: Bool
+        ) = lock.withLock {
+            guard !isClosed else {
+                return ([], nil, false, -1, false)
+            }
+            var shouldTriggerRawMode = false
+            if fileDescriptor >= 0 {
+                shouldTriggerRawMode = readAvailableLocked() || shouldTriggerRawMode
+            }
+            let finalStep = parser.finish()
+            if finalStep.shouldEnterRawMode {
+                shouldTriggerRawMode = true
+            }
+            if !finalStep.forwardedOutput.isEmpty {
+                pendingForwardedChunks.append(finalStep.forwardedOutput)
+            }
+
+            isClosed = true
+            drainScheduled = false
+            let chunks = pendingForwardedChunks
+            pendingForwardedChunks.removeAll(keepingCapacity: false)
+            let source = readSource
+            let started = didStart
+            let descriptor = source == nil ? fileDescriptor : -1
+            readSource = nil
+            fileDescriptor = -1
+            return (chunks, source, started, descriptor, shouldTriggerRawMode)
+        }
+
+        if let source = outcome.sourceToCancel {
+            source.cancel()
+            if !outcome.wasStarted {
+                source.resume()
+            }
+        } else if outcome.unownedDescriptor >= 0 {
+            Darwin.close(outcome.unownedDescriptor)
+        }
+        try? FileManager.default.removeItem(at: fifoURL)
+        try? FileManager.default.removeItem(at: directoryURL)
+        return outcome.remainingChunks
+    }
+
+    private func handleReadableEvent() {
+        let outcome: (shouldTriggerRawMode: Bool, shouldScheduleDrain: Bool) = lock.withLock {
+            guard !isClosed, fileDescriptor >= 0 else {
+                return (false, false)
+            }
+            let triggered = readAvailableLocked()
+            let needsDrain = !pendingForwardedChunks.isEmpty && !drainScheduled
+            if needsDrain {
+                drainScheduled = true
+            }
+            return (triggered, needsDrain)
+        }
+
+        if outcome.shouldTriggerRawMode {
+            onReadyForRawMode()
+        }
+        if outcome.shouldScheduleDrain {
+            DispatchQueue.main.async { [weak self] in
+                self?.drainForwardedOutputOnMain()
+            }
+        }
+    }
+
+    private func readAvailableLocked() -> Bool {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var shouldTriggerRawMode = false
+        while fileDescriptor >= 0 {
+            let count = Darwin.read(fileDescriptor, &buffer, buffer.count)
+            if count > 0 {
+                let step = parser.consume(buffer[0..<Int(count)])
+                if step.shouldEnterRawMode {
+                    shouldTriggerRawMode = true
+                }
+                if !step.forwardedOutput.isEmpty {
+                    pendingForwardedChunks.append(step.forwardedOutput)
+                }
+            } else if count < 0, errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        return shouldTriggerRawMode
+    }
+
+    private func drainForwardedOutputOnMain() {
+        let chunks: [[UInt8]] = lock.withLock {
+            drainScheduled = false
+            guard !isClosed, !pendingForwardedChunks.isEmpty else { return [] }
+            let taken = pendingForwardedChunks
+            pendingForwardedChunks.removeAll(keepingCapacity: true)
+            return taken
+        }
+        guard !chunks.isEmpty else { return }
+        dispatchPrecondition(condition: .onQueue(.main))
+        MainActor.assumeIsolated {
+            for chunk in chunks {
+                onForwardedOutput(chunk)
+            }
         }
     }
 }
@@ -2724,7 +3079,6 @@ private struct TerminalProcessLaunchGateEchoFilter {
     }
 }
 
-#if canImport(SwiftTerm)
 private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, OrderedPTYProcessDelegate {
     /// `forkpty` has already allowed the requested executable to run when the
     /// parent receives its master descriptor. Starting through this tiny
@@ -2733,11 +3087,13 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
     /// shell parameters, so no user-controlled value is interpolated into the
     /// script.
     private var process: OrderedPTYProcess?
+    private var sshLogMonitor: SSHPTYDiagnosticLogMonitor?
     private var outputHandler: TerminalOutputHandler?
     private var terminationHandler: TerminalTerminationHandler?
     private var launchGateEchoFilter = TerminalProcessLaunchGateEchoFilter()
-    private var windowSize = winsize(ws_row: 32, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
-    private let windowSizeLock = NSLock()
+    private nonisolated(unsafe) var windowSize = winsize(ws_row: 32, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
+    private nonisolated(unsafe) var launchWindowSize = winsize(ws_row: 32, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
+    private nonisolated let windowSizeLock = NSLock()
     var pid: pid_t? {
         guard let process, process.shellPid > 0 else { return nil }
         return process.shellPid
@@ -2749,6 +3105,7 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
 
     deinit {
         _ = process?.terminate()
+        _ = sshLogMonitor?.drainAndClose()
     }
 
     func start(
@@ -2762,10 +3119,13 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
     ) throws {
         stop()
         resize(columns: columns, rows: rows)
+        windowSizeLock.lock()
+        launchWindowSize = windowSize
+        windowSizeLock.unlock()
         outputHandler = output
         terminationHandler = termination
         launchGateEchoFilter = TerminalProcessLaunchGateEchoFilter()
-        let requiresRawSSHMode = SSHPTYTerminalMode.requiresRawPreconfiguration(
+        let requiresDeferredSandboxRawMode = SSHPTYTerminalMode.requiresDeferredSandboxRawMode(
             for: executable,
             arguments: arguments
         )
@@ -2806,7 +3166,38 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
 
         let localProcess = OrderedPTYProcess(delegate: self, dispatchQueue: .main)
         process = localProcess
+
+        var logMonitor: SSHPTYDiagnosticLogMonitor?
         do {
+            let effectiveArguments: [String]
+            if requiresDeferredSandboxRawMode {
+                let monitor = try SSHPTYDiagnosticLogMonitor(
+                    onReadyForRawMode: { [weak self, weak localProcess] in
+                        guard let self, let localProcess else { return }
+                        _ = localProcess.configureMasterFileDescriptor { masterDescriptor in
+                            try? SSHPTYTerminalMode.configureRawMode(on: masterDescriptor)
+                        }
+                        // If the window resized while OpenSSH was connecting or
+                        // authenticating, re-sync the settled size now that
+                        // `client_loop` has its SIGWINCH handler installed.
+                        if var updatedSize = self.windowSizeIfChangedSinceLaunch() {
+                            localProcess.updateWindowSize(&updatedSize)
+                        }
+                    },
+                    onForwardedOutput: { [weak self] bytes in
+                        self?.deliverMonitorOutput(bytes)
+                    }
+                )
+                logMonitor = monitor
+                sshLogMonitor = monitor
+                effectiveArguments = SSHPTYDiagnosticLogMonitor.injectedSSHArguments(
+                    for: arguments,
+                    logFilePath: monitor.fifoURL.path
+                )
+            } else {
+                effectiveArguments = arguments
+            }
+
             try localProcess.startProcess(
                 executable: "/bin/sh",
                 args: [
@@ -2814,7 +3205,7 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
                     TerminalProcessLaunchGate.script,
                     "jts-pty-launch-gate",
                     executable,
-                ] + arguments,
+                ] + effectiveArguments,
                 environment: gatedEnvironment,
                 preservingDescriptor: readyWriteDescriptor
             ) { masterFileDescriptor, childPID in
@@ -2829,11 +3220,6 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
                     rows: rows,
                     on: masterFileDescriptor
                 )
-                if requiresRawSSHMode {
-                    try SSHPTYTerminalMode.configureRawMode(
-                        on: masterFileDescriptor
-                    )
-                }
                 try releaseLaunchGate(
                     on: masterFileDescriptor,
                     bytes: TerminalProcessLaunchGate.releaseBytes
@@ -2848,8 +3234,11 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
                     "The ordered PTY process could not launch \(executable)."
                 )
             }
+            logMonitor?.start()
         } catch {
             _ = localProcess.terminate()
+            _ = logMonitor?.drainAndClose()
+            sshLogMonitor = nil
             process = nil
             outputHandler = nil
             terminationHandler = nil
@@ -2874,6 +3263,8 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
 
     func stop() {
         let bufferedOutput = process?.terminate() ?? []
+        let bufferedLogOutput = sshLogMonitor?.drainAndClose() ?? []
+        sshLogMonitor = nil
         if let outputHandler {
             for bytes in bufferedOutput {
                 let filtered = launchGateEchoFilter.filter(bytes)
@@ -2885,6 +3276,9 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
             if !finalBytes.isEmpty {
                 outputHandler(finalBytes)
             }
+            for bytes in bufferedLogOutput where !bytes.isEmpty {
+                outputHandler(bytes)
+            }
         }
         outputHandler = nil
         terminationHandler = nil
@@ -2894,6 +3288,8 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
     func processTerminated(_ source: OrderedPTYProcess, exitCode: Int32?) {
         let output = outputHandler
         let handler = terminationHandler
+        let bufferedLogOutput = sshLogMonitor?.drainAndClose() ?? []
+        sshLogMonitor = nil
         process = nil
 
         guard let handler else { return }
@@ -2902,6 +3298,9 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
         MainActor.assumeIsolated {
             if !finalBytes.isEmpty {
                 output?(finalBytes)
+            }
+            for bytes in bufferedLogOutput where !bytes.isEmpty {
+                output?(bytes)
             }
             handler(TerminalProcessExitStatus.exitCode(fromWaitStatus: exitCode))
         }
@@ -2914,6 +3313,22 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
         MainActor.assumeIsolated {
             outputHandler(bytes)
         }
+    }
+
+    @MainActor
+    private func deliverMonitorOutput(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty, let outputHandler else { return }
+        outputHandler(bytes)
+    }
+
+    private nonisolated func windowSizeIfChangedSinceLaunch() -> winsize? {
+        windowSizeLock.lock()
+        defer { windowSizeLock.unlock() }
+        guard windowSize.ws_col != launchWindowSize.ws_col
+            || windowSize.ws_row != launchWindowSize.ws_row else {
+            return nil
+        }
+        return windowSize
     }
 
     func getWindowSize() -> winsize {
@@ -3089,115 +3504,4 @@ private final class OrderedPTYProcessBackend: NSObject, TerminalProcessBackend, 
         }
         return nil
     }
-
 }
-#else
-private final class DarwinPTYProcessBackend: TerminalProcessBackend {
-    private var masterFileDescriptor: Int32 = -1
-    private var childPID: pid_t = 0
-    private var readerTask: Task<Void, Never>?
-    private var terminationWatcher: Task<Void, Never>?
-
-    var pid: pid_t? {
-        childPID > 0 ? childPID : nil
-    }
-
-    var isRunning: Bool {
-        childPID > 0
-    }
-
-    func start(
-        executable: String,
-        arguments: [String],
-        environment: [String],
-        columns: UInt16,
-        rows: UInt16,
-        output: @escaping TerminalOutputHandler,
-        termination: @escaping TerminalTerminationHandler
-    ) throws {
-        stop()
-
-        var initialSize = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
-        var childEnvironment = ProcessInfo.processInfo.environment
-        for entry in environment {
-            let parts = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2 else { continue }
-            childEnvironment[String(parts[0])] = String(parts[1])
-        }
-        let launch = try PTYProcessLauncher.launch(
-            executable: executable,
-            arguments: arguments,
-            environment: childEnvironment.map { "\($0.key)=\($0.value)" },
-            windowSize: &initialSize
-        )
-        let fileDescriptor = launch.masterFd
-        let forkedPID = launch.pid
-
-        masterFileDescriptor = fileDescriptor
-        childPID = forkedPID
-
-        let readTask = Task.detached { [fileDescriptor] in
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while !Task.isCancelled {
-                let byteCount = Darwin.read(fileDescriptor, &buffer, buffer.count)
-                guard byteCount > 0 else { break }
-                await output(Array(buffer.prefix(Int(byteCount))))
-            }
-        }
-        readerTask = readTask
-
-        terminationWatcher = Task.detached { [forkedPID] in
-            var status: Int32 = 0
-            var result: pid_t
-            repeat {
-                result = Darwin.waitpid(forkedPID, &status, 0)
-            } while result < 0 && errno == EINTR
-            await readTask.value
-            await termination(TerminalProcessExitStatus.exitCode(
-                fromWaitStatus: result == forkedPID ? status : nil
-            ))
-        }
-    }
-
-    func send(_ text: String) {
-        guard let data = text.data(using: .utf8), masterFileDescriptor >= 0 else { return }
-        data.withUnsafeBytes { buffer in
-            guard let baseAddress = buffer.baseAddress else { return }
-            var offset = 0
-            while offset < data.count {
-                let written = Darwin.write(
-                    masterFileDescriptor,
-                    baseAddress.advanced(by: offset),
-                    data.count - offset
-                )
-                if written > 0 {
-                    offset += written
-                } else if errno != EINTR {
-                    break
-                }
-            }
-        }
-    }
-
-    func resize(columns: UInt16, rows: UInt16) {
-        guard masterFileDescriptor >= 0 else { return }
-        var size = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
-        _ = ioctl(masterFileDescriptor, TIOCSWINSZ, &size)
-    }
-
-    func stop() {
-        if childPID > 0 {
-            kill(childPID, SIGTERM)
-        }
-        readerTask?.cancel()
-        readerTask = nil
-        terminationWatcher?.cancel()
-        terminationWatcher = nil
-        if masterFileDescriptor >= 0 {
-            close(masterFileDescriptor)
-            masterFileDescriptor = -1
-        }
-        childPID = 0
-    }
-}
-#endif

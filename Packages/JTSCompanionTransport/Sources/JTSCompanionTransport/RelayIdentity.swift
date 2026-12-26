@@ -27,6 +27,10 @@ public struct RelayIdentity: Sendable, CustomStringConvertible, CustomDebugStrin
         try key.signature(for: proof).rawRepresentation.base64EncodedString()
     }
 
+    public func signRaw(_ data: Data) throws -> Data {
+        try key.signature(for: data).rawRepresentation
+    }
+
     public func proof(endpoint: RelayEndpoint, operation: RelayOperation, challenge: RelayChallenge,
                       payload: Data, now: Date = Date()) throws -> RelayProof {
         let canonical = try Self.canonicalProof(endpoint: endpoint, deviceID: deviceID, operation: operation,

@@ -127,6 +127,7 @@ final class ApplicationWorkspaceRuntime {
     static let shared = ApplicationWorkspaceRuntime()
     let macDesktops = MacDesktopWorkspaceStore()
     let terminals = TerminalWorkspaceStore()
+    let aiActivity = AIActivityStore()
     let broadcasts = TerminalBroadcastCoordinator()
     let tunnels = SSHTunnelManagerStore()
     let files = RemoteFilesWorkspaceStore()

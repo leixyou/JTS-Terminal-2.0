@@ -33,7 +33,7 @@ nonisolated enum MCPToolAnnotations {
             return .additive(idempotent: true)
         case "jts_open_terminal", "jts_open_desktop", "jts_close_desktop":
             return .additive(idempotent: false)
-        case "jts_exec", "jts_write_file", "jts_upload_file", "jts_download_file",
+        case "jts_exec", "jts_sudo_exec", "jts_write_file", "jts_upload_file", "jts_download_file",
              "jts_rename", "jts_remove", "jts_terminal_exec",
              "jts_companion_pairing", "jts_desktop_action", "jts_windows_exec",
              "jts_windows_files", "jts_windows_task",
@@ -49,7 +49,14 @@ nonisolated enum MCPToolAnnotations {
         guard let kind = kind(forTool: name) else { return nil }
         switch kind {
         case .readOnly:
-            return ["readOnlyHint": true]
+            // MCP 2025-03-26 / 2025-11-25 defaults destructiveHint to true when
+            // omitted; declare it explicitly false so clients do not flag
+            // read-only discovery/inspection tools as destructive.
+            return [
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+            ]
         case let .additive(idempotent):
             return [
                 "readOnlyHint": false,

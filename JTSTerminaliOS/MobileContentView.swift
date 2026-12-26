@@ -204,6 +204,16 @@ struct MobileRootView: View {
                 Label("Export Profiles", systemImage: "square.and.arrow.up")
             }
             .disabled(store.profiles.isEmpty)
+
+            Divider()
+
+            Link(destination: URL(string: "https://github.com/leixyou/JTS-Terminal-2.0/blob/main/PRIVACY.md")!) {
+                Label("Privacy Policy", systemImage: "hand.raised")
+            }
+
+            Link(destination: URL(string: "https://github.com/leixyou/JTS-Terminal-2.0/issues")!) {
+                Label("Support", systemImage: "questionmark.circle")
+            }
         } label: {
             Label("Profiles", systemImage: "folder.badge.gearshape")
         }

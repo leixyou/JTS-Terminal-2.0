@@ -20,10 +20,18 @@ enum AppAboutPanel {
             dateText = unknown
         }
 
-        var details = [language.localized("Build date: \(dateText)", "构建日期：\(dateText)")]
+        var details = [
+            language.localized("Build date: \(dateText)", "构建日期：\(dateText)"),
+            language.localized(
+                "Edition: \(AppSandboxRuntime.distributionChannelLabel(language: language))",
+                "版本类型：\(AppSandboxRuntime.distributionChannelLabel(language: language))"
+            )
+        ]
+        #if DEBUG
         if let configuration = metadata["Configuration"], !configuration.isEmpty {
             details.append(language.localized("Configuration: \(configuration)", "构建类型：\(configuration)"))
         }
+        #endif
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         let credits = NSAttributedString(

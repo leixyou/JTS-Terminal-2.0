@@ -1025,7 +1025,7 @@ struct WindowsMCPToolDispatcher {
             )
         ) { tool, target, arguments in
             do {
-                let result = try client.invokeWindowsTool(
+                let result = try await client.invokeWindowsToolAsync(
                     tool.rawValue,
                     targetID: target.targetID.uuidString.lowercased(),
                     arguments: arguments

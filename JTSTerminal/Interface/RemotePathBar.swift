@@ -54,6 +54,7 @@ nonisolated enum RemotePathComponents {
 /// you press Return; Escape or clicking away keeps the current folder.
 struct RemotePathBar: View {
     @Environment(\.appLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
     let path: String
     let isEnabled: Bool
     let navigate: (String) -> Void
@@ -61,29 +62,47 @@ struct RemotePathBar: View {
     @State private var draft = ""
     @FocusState private var isFieldFocused: Bool
 
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
+
     var body: some View {
         Group {
             if isEditing {
-                TextField(language.localized("Remote path", "远程路径"), text: $draft)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
-                    .focused($isFieldFocused)
-                    .onSubmit {
-                        isEditing = false
-                        navigate(draft)
-                    }
-                    .onExitCommand {
-                        isEditing = false
-                    }
-                    .onChange(of: isFieldFocused) { _, isFocused in
-                        if !isFocused {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.humanAccent)
+                    TextField(language.localized("Remote path", "远程路径"), text: $draft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(palette.primaryText)
+                        .focused($isFieldFocused)
+                        .onSubmit {
+                            isEditing = false
+                            navigate(draft)
+                        }
+                        .onExitCommand {
                             isEditing = false
                         }
-                    }
-                    .task {
-                        isFieldFocused = true
-                    }
-                    .accessibilityIdentifier("remote-files-path-field")
+                        .onChange(of: isFieldFocused) { _, isFocused in
+                            if !isFocused {
+                                isEditing = false
+                            }
+                        }
+                        .task {
+                            isFieldFocused = true
+                        }
+                        .accessibilityIdentifier("remote-files-path-field")
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(palette.insetSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(palette.humanPillBorder, lineWidth: 1)
+                )
             } else {
                 breadcrumbs
             }
@@ -94,38 +113,48 @@ struct RemotePathBar: View {
     private var breadcrumbs: some View {
         let components = RemotePathComponents.components(of: path)
         return ScrollView(.horizontal) {
-            HStack(spacing: 2) {
+            HStack(spacing: 3) {
                 ForEach(components) { component in
+                    let isLast = component == components.last
                     Button {
                         navigate(component.path)
                     } label: {
                         if component.path == "~" {
                             Label(language.localized("Home", "主目录"), systemImage: "house")
                                 .labelStyle(.iconOnly)
+                                .font(.system(size: 11, weight: isLast ? .semibold : .regular))
                         } else {
                             Text(component.title)
+                                .font(.system(size: 12, weight: isLast ? .semibold : .regular, design: .monospaced))
                                 .lineLimit(1)
                         }
                     }
-                    .buttonStyle(.borderless)
-                    .fontWeight(component == components.last ? Font.Weight.semibold : Font.Weight.regular)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(isLast ? palette.primaryText : palette.secondaryText)
                     .disabled(!isEnabled)
                     .help(component.path)
 
-                    if component != components.last {
+                    if !isLast {
                         Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(palette.mutedText)
                             .accessibilityHidden(true)
                     }
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
         }
         .scrollIndicators(.hidden)
         .defaultScrollAnchor(.trailing)
-        .frame(height: 24)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .frame(height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(palette.insetSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 1)
+        )
         .contentShape(Rectangle())
         .onTapGesture {
             guard isEnabled else { return }

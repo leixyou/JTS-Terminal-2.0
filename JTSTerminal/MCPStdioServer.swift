@@ -23,6 +23,7 @@ enum LegacyMCPPermission: Hashable {
     case commandExecution
     case fileAccess
     case destructiveOperations
+    case elevation
 }
 
 enum LegacyMCPExternalData: Hashable {
@@ -140,6 +141,8 @@ private extension LegacyMCPPermission {
             return .fileAccess
         case .destructiveOperations:
             return .destructiveOperations
+        case .elevation:
+            return .elevation
         }
     }
 }
@@ -266,6 +269,12 @@ final class MCPStdioServer {
         CommandLine.arguments.contains("--mcp")
     }
 
+    /// 2.0-only elevation tool; intentionally outside the frozen 1.2 legacy
+    /// tool list so the fifteen existing tools keep their exact schema.
+    static let sudoExecToolName = "jts_sudo_exec"
+
+    nonisolated static let serverInstructions = "JTS Terminal MCP server for authorized remote SSH hosts, SFTP file operations, live Local Shell and SSH terminal panes, and paired Windows companions. Call jts_list_servers first to discover enabled server aliases and capabilities. Use jts_exec or jts_sudo_exec for remote commands, jts_read_file / jts_write_file / jts_upload_file / jts_download_file / jts_list_dir / jts_stat / jts_mkdir / jts_rename / jts_remove for remote files, and jts_list_open_terminals / jts_open_terminal / jts_terminal_exec / jts_terminal_read for interactive Local Shell or SSH panes."
+
     nonisolated static func requestedRegistrationID(arguments: [String]) -> String? {
         let marker = "--mcp-client-registration"
         let indexes = arguments.indices.filter { arguments[$0] == marker }
@@ -340,8 +349,10 @@ final class MCPStdioServer {
     private let windowsDispatcher: WindowsMCPToolDispatcher
     private let remoteGrantStore: RemoteClientGrantStore
     private let clientRegistration: MCPClientRegistrationRecord?
+    private let sudoPasswordReader: (String) async throws -> String?
     private let runtimeRegistrationObserver:
         ((MCPClientRegistrationRecord) -> Void)?
+    private weak var aiActivityStore: AIActivityStore?
     private var didRecordRuntimeRegistration = false
 
     private var mcpClientID: String {
@@ -361,8 +372,10 @@ final class MCPStdioServer {
         windowsDispatcher: WindowsMCPToolDispatcher? = nil,
         remoteGrantStore: RemoteClientGrantStore? = nil,
         clientRegistration: MCPClientRegistrationRecord? = nil,
+        sudoPasswordReader: ((String) async throws -> String?)? = nil,
         runtimeRegistrationObserver:
-            ((MCPClientRegistrationRecord) -> Void)? = nil
+            ((MCPClientRegistrationRecord) -> Void)? = nil,
+        aiActivityStore: AIActivityStore? = nil
     ) {
         self.modelContext = modelContext
         self.terminalBridgeClient = terminalBridgeClient
@@ -372,7 +385,18 @@ final class MCPStdioServer {
         self.windowsDispatcher = windowsDispatcher ?? .guiBridge(client: terminalBridgeClient)
         self.remoteGrantStore = remoteGrantStore ?? .shared
         self.clientRegistration = clientRegistration
+        self.sudoPasswordReader = sudoPasswordReader ?? { account in
+            try await Task.detached(priority: .userInitiated) {
+                if let separate = try SSHCredentialVaultAccess.read(
+                    account: SudoCredentialStore.account(sshAccount: account)
+                ), !separate.isEmpty {
+                    return separate
+                }
+                return try SSHCredentialVaultAccess.read(account: account)
+            }.value
+        }
         self.runtimeRegistrationObserver = runtimeRegistrationObserver
+        self.aiActivityStore = aiActivityStore
     }
 
     func runStdio() async {
@@ -385,17 +409,39 @@ final class MCPStdioServer {
         }
     }
 
+    nonisolated static let defaultProtocolVersion = "2025-11-25"
+    nonisolated static let supportedProtocolVersions: [String] = [
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05",
+    ]
+
+    nonisolated static func negotiatedProtocolVersion(requested: String?) -> String {
+        guard let requested = requested?.trimmingCharacters(in: .whitespacesAndNewlines),
+              supportedProtocolVersions.contains(requested) else {
+            return defaultProtocolVersion
+        }
+        return requested
+    }
+
     func handleLine(_ line: String) async -> String? {
         guard let data = line.data(using: .utf8) else {
             return encodedError(id: nil, code: -32700, message: "Request is not UTF-8.")
         }
+        return await handleJSONRPCData(data).flatMap { String(data: $0, encoding: .utf8) }
+    }
 
+    func handleJSONRPCData(_ data: Data) async -> Data? {
+        let responseString: String?
         do {
             guard let request = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return encodedError(id: nil, code: -32600, message: "Invalid JSON-RPC request.")
+                responseString = encodedError(id: nil, code: -32600, message: "Invalid JSON-RPC request.")
+                return responseString?.data(using: .utf8)
             }
             guard let method = request["method"] as? String else {
-                return encodedError(id: request["id"], code: -32600, message: "Missing method.")
+                responseString = encodedError(id: request["id"], code: -32600, message: "Missing method.")
+                return responseString?.data(using: .utf8)
             }
 
             if method.hasPrefix("notifications/") {
@@ -405,12 +451,13 @@ final class MCPStdioServer {
             let id = request["id"]
             let params = request["params"] as? [String: Any] ?? [:]
             let result = try await handle(method: method, params: params)
-            return encodedResponse(id: id, result: result)
+            responseString = encodedResponse(id: id, result: result)
         } catch let failure as MCPToolFailure {
-            return encodedError(id: (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["id"], code: -32000, message: failure.message)
+            responseString = encodedError(id: (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["id"], code: -32000, message: failure.message)
         } catch {
-            return encodedError(id: (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["id"], code: -32603, message: error.localizedDescription)
+            responseString = encodedError(id: (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["id"], code: -32603, message: error.localizedDescription)
         }
+        return responseString?.data(using: .utf8)
     }
 
     private func handle(method: String, params: [String: Any]) async throws -> [String: Any] {
@@ -421,8 +468,11 @@ final class MCPStdioServer {
                 runtimeRegistrationObserver?(clientRegistration)
                 didRecordRuntimeRegistration = true
             }
+            let protocolVersion = Self.negotiatedProtocolVersion(
+                requested: params["protocolVersion"] as? String
+            )
             return [
-                "protocolVersion": "2025-11-25",
+                "protocolVersion": protocolVersion,
                 "capabilities": [
                     "tools": [:],
                     "resources": ["subscribe": false, "listChanged": false]
@@ -430,7 +480,8 @@ final class MCPStdioServer {
                 "serverInfo": [
                     "name": "jts-terminal",
                     "version": "1.0"
-                ]
+                ],
+                "instructions": Self.serverInstructions
             ]
         case "ping":
             try requireRegisteredClient()
@@ -482,6 +533,9 @@ final class MCPStdioServer {
 
     private func callTool(name: String, arguments: [String: Any]) async throws -> [String: Any] {
         #if ENABLE_RDP_2
+        if name == Self.sudoExecToolName {
+            return try await sudoExec(arguments)
+        }
         if let deviceTool = CompanionDeviceMCPTool(rawValue: name) {
             guard AppReleasePolicy.includesNativeRDP else { throw MCPToolFailure(message: "Unknown MCP tool.") }
             return await callDeviceTool(deviceTool, arguments: arguments)
@@ -518,13 +572,13 @@ final class MCPStdioServer {
         case "jts_remove":
             return try await remove(arguments)
         case "jts_list_open_terminals":
-            return try listOpenTerminals()
+            return try await listOpenTerminals()
         case "jts_open_terminal":
             return try await openTerminal(arguments)
         case "jts_terminal_exec":
-            return try terminalExec(arguments)
+            return try await terminalExec(arguments)
         case "jts_terminal_read":
-            return try terminalRead(arguments)
+            return try await terminalRead(arguments)
         default:
             throw MCPToolFailure(message: "Unknown JTS Terminal MCP tool: \(name)")
         }
@@ -540,7 +594,7 @@ final class MCPStdioServer {
             routed["targetId"] = target.targetID.uuidString.lowercased()
             routed["_jtsClientID"] = mcpClientID
             routed["_jtsClientDisplayIdentity"] = mcpClientDisplayIdentity
-            let response = try terminalBridgeClient.invokeDeviceTool(tool.rawValue,
+            let response = try await terminalBridgeClient.invokeDeviceToolAsync(tool.rawValue,
                 targetID: target.targetID.uuidString.lowercased(), arguments: routed)
             guard let value = response["structuredContent"] as? [String: Any], value["ok"] as? Bool == true,
                   value["targetId"] as? String == target.targetID.uuidString.lowercased() else { throw TerminalMCPBridgeError.invalidResponse }
@@ -557,7 +611,7 @@ final class MCPStdioServer {
             if tool == .listTargets {
                 var payload = try listTargetPayload()
                 do {
-                    let routes = try terminalBridgeClient.discoverDeviceRoutes(clientID: mcpClientID, displayIdentity: mcpClientDisplayIdentity)
+                    let routes = try await terminalBridgeClient.discoverDeviceRoutesAsync(clientID: mcpClientID, displayIdentity: mcpClientDisplayIdentity)
                     payload["independentRoutes"] = routes
                     if var targets = payload["targets"] as? [[String: Any]] {
                         for index in targets.indices {
@@ -760,7 +814,7 @@ final class MCPStdioServer {
         let cwd = optionalString("cwd", in: arguments)
         let timeout = boundedTimeout(arguments["timeoutSeconds"], defaultSeconds: 60)
         let maxBytes = boundedByteLimit(arguments["maxOutputBytes"], defaultBytes: 1_048_576)
-        let remoteCommand = cwd.map { "cd -- \(SSHCommandBuilder.shellQuote($0)) && \(command)" } ?? command
+        let remoteCommand = cwd.map { "cd -- \(SSHCommandBuilder.shellQuoteRemotePath($0)) && \(command)" } ?? command
         let started = Date()
         let result = try await remoteRunner.runSSH(session: session, remoteCommand: remoteCommand, timeoutSeconds: timeout)
         let finished = Date()
@@ -776,6 +830,90 @@ final class MCPStdioServer {
             "durationMs": Int(finished.timeIntervalSince(started) * 1000)
         ]))
     }
+
+    #if ENABLE_RDP_2
+    /// Runs one bounded command through the remote `sudo -S`. The saved SSH
+    /// password is never placed in the remote command, terminal transcript,
+    /// audit summary, or MCP result; it is written only to the SSH channel's
+    /// stdin, and the child shell immediately redirects stdin to /dev/null so a
+    /// NOPASSWD sudo cannot expose the unused password to the command.
+    private func sudoExec(_ arguments: [String: Any]) async throws -> [String: Any] {
+        let session = try session(from: arguments)
+        guard session.connectionType == .ssh else {
+            throw MCPToolFailure(
+                message: "jts_sudo_exec is available only for SSH servers. Use the manual root-pane workflow for Local Shell."
+            )
+        }
+        guard session.mcpEnabled else {
+            throw MCPToolFailure(
+                message: "jts_sudo_exec requires MCP to be enabled for this server in Server Properties > AI / MCP Access."
+            )
+        }
+        guard session.mcpAllowSudo else {
+            throw MCPToolFailure(
+                message: "jts_sudo_exec requires 'Allow AI sudo commands on this SSH server' in Server Properties > AI / MCP Access."
+            )
+        }
+
+        let command = try requiredString("command", in: arguments)
+        let cwd = optionalString("cwd", in: arguments)
+        let timeout = boundedTimeout(arguments["timeoutSeconds"], defaultSeconds: 60)
+        let maxBytes = boundedByteLimit(arguments["maxOutputBytes"], defaultBytes: 1_048_576)
+
+        _ = try authorizeLegacy(
+            session: session,
+            capabilities: [.commandExecution, .elevation],
+            externalDataTypes: [.commandOutput],
+            category: "legacy.elevation"
+        )
+
+        let snapshot = SSHSessionLaunchSnapshot(session: session)
+        guard let password = try await sudoPasswordReader(snapshot.credentialAccount),
+              !password.isEmpty else {
+            throw MCPToolFailure(
+                message: "No saved SSH or sudo password is available for this server. jts_sudo_exec requires the saved connection password or a separate sudo password; add one in Server Properties or use jts_terminal_exec after a manual sudo authorization."
+            )
+        }
+        guard !password.contains("\n"), !password.contains("\r") else {
+            throw MCPToolFailure(
+                message: "The saved SSH password contains a line break and cannot be passed to sudo -S."
+            )
+        }
+
+        let rootScript = cwd.map {
+            "exec 0</dev/null; cd -- \(SSHCommandBuilder.shellQuoteRemotePath($0)) && \(command)"
+        } ?? "exec 0</dev/null; \(command)"
+        let remoteCommand = "/usr/bin/sudo -S -p '' -- /bin/sh -c \(SSHCommandBuilder.shellQuote(rootScript))"
+        let started = Date()
+        let result = try await remoteRunner.runSSH(
+            session: session,
+            remoteCommand: remoteCommand,
+            standardInput: password + "\n",
+            timeoutSeconds: timeout
+        )
+        let finished = Date()
+        let stdout = truncate(result.standardOutput, maxBytes: maxBytes)
+        let stderr = truncate(result.standardError, maxBytes: maxBytes)
+        let truncated = stdout.truncated || stderr.truncated
+        audit(
+            tool: Self.sudoExecToolName,
+            session: session,
+            summary: command,
+            exitCode: Int(result.exitCode),
+            truncated: truncated,
+            started: started,
+            finished: finished
+        )
+        return toolResult(try jsonText([
+            "exitCode": Int(result.exitCode),
+            "stdout": stdout.text,
+            "stderr": stderr.text,
+            "truncated": truncated,
+            "durationMs": Int(finished.timeIntervalSince(started) * 1000),
+            "elevated": true
+        ]))
+    }
+    #endif
 
     private func listDirectory(_ arguments: [String: Any]) async throws -> [String: Any] {
         let session = try session(from: arguments)
@@ -848,18 +986,23 @@ final class MCPStdioServer {
             session: session
         )
         let path = try requiredString("path", in: arguments)
-        let content = try requiredString("content", in: arguments)
-        let encoding = optionalString("encoding", in: arguments) ?? "utf8"
+        guard let content = arguments["content"] as? String else {
+            throw MCPToolFailure(message: "Missing required parameter: content")
+        }
+        let encoding = (optionalString("encoding", in: arguments) ?? "utf8").lowercased()
         let createParents = boolValue(arguments["createParents"]) ?? false
         let mode = optionalString("mode", in: arguments)
         let data: Data
-        if encoding == "base64" {
+        switch encoding {
+        case "base64":
             guard let decoded = Data(base64Encoded: content) else {
                 throw MCPToolFailure(message: "Invalid base64 content.")
             }
             data = decoded
-        } else {
+        case "utf8", "utf-8":
             data = Data(content.utf8)
+        default:
+            throw MCPToolFailure(message: "Unsupported encoding '\(encoding)'. Use 'utf8' or 'base64'.")
         }
         let started = Date()
         let result = try await remoteRunner.runSSH(
@@ -902,7 +1045,7 @@ final class MCPStdioServer {
         if isDirectory, !recursive {
             throw MCPToolFailure(message: "Local upload path is a directory. Set recursive=true to upload directories.")
         }
-        let resume = (boolValue(arguments["resume"]) ?? true) && !recursive
+        let resume = (boolValue(arguments["resume"]) ?? false) && !recursive
         let expectedBytes = recursive ? nil : localFileSize(at: localPath)
 
         return try await runFileTransfer(
@@ -932,7 +1075,7 @@ final class MCPStdioServer {
             overwritesLocalDestination: destinationExists
         )
         let recursive = boolValue(arguments["recursive"]) ?? false
-        let resume = (boolValue(arguments["resume"]) ?? true) && !recursive
+        let resume = (boolValue(arguments["resume"]) ?? false) && !recursive
         let createParents = boolValue(arguments["createParents"]) ?? true
         if createParents {
             do {
@@ -1067,7 +1210,7 @@ final class MCPStdioServer {
         )
         let path = try requiredString("path", in: arguments)
         let parents = boolValue(arguments["parents"]) ?? false
-        return try await runSimpleShellTool("jts_mkdir", session: session, summary: path, command: "\(parents ? "mkdir -p --" : "mkdir --") \(SSHCommandBuilder.shellQuote(path))")
+        return try await runSimpleShellTool("jts_mkdir", session: session, summary: path, command: "\(parents ? "mkdir -p --" : "mkdir --") \(SSHCommandBuilder.shellQuoteRemotePath(path))")
     }
 
     private func rename(_ arguments: [String: Any]) async throws -> [String: Any] {
@@ -1078,7 +1221,7 @@ final class MCPStdioServer {
         )
         let from = try requiredString("from", in: arguments)
         let to = try requiredString("to", in: arguments)
-        return try await runSimpleShellTool("jts_rename", session: session, summary: "\(from) -> \(to)", command: "mv -- \(SSHCommandBuilder.shellQuote(from)) \(SSHCommandBuilder.shellQuote(to))")
+        return try await runSimpleShellTool("jts_rename", session: session, summary: "\(from) -> \(to)", command: "mv -- \(SSHCommandBuilder.shellQuoteRemotePath(from)) \(SSHCommandBuilder.shellQuoteRemotePath(to))")
     }
 
     private func remove(_ arguments: [String: Any]) async throws -> [String: Any] {
@@ -1089,9 +1232,10 @@ final class MCPStdioServer {
         )
         let path = try requiredString("path", in: arguments)
         let recursive = boolValue(arguments["recursive"]) ?? false
+        let quotedPath = SSHCommandBuilder.shellQuoteRemotePath(path)
         let command = recursive
-            ? "rm -rf -- \(SSHCommandBuilder.shellQuote(path))"
-            : "if [ -d \(SSHCommandBuilder.shellQuote(path)) ]; then rmdir -- \(SSHCommandBuilder.shellQuote(path)); else rm -- \(SSHCommandBuilder.shellQuote(path)); fi"
+            ? "rm -rf -- \(quotedPath)"
+            : "if [ -d \(quotedPath) ] && [ ! -L \(quotedPath) ]; then rmdir -- \(quotedPath); else rm -- \(quotedPath); fi"
         return try await runSimpleShellTool("jts_remove", session: session, summary: path, command: command)
     }
 
@@ -1106,7 +1250,7 @@ final class MCPStdioServer {
         return toolResult(try jsonText(["exitCode": Int(result.exitCode), "stdout": result.standardOutput, "stderr": result.standardError]))
     }
 
-    private func listOpenTerminals() throws -> [String: Any] {
+    private func listOpenTerminals() async throws -> [String: Any] {
         var listedAliases: Set<String> = []
         for session in try enabledTerminalSessions() {
             recordDiscoveryAudit(
@@ -1117,8 +1261,8 @@ final class MCPStdioServer {
             )
             listedAliases.insert(session.effectiveMCPAlias)
         }
-        let terminals = try terminalBridgeClient
-            .listOpenTerminals(clientID: mcpClientID)
+        let terminals = try await terminalBridgeClient
+            .listOpenTerminalsAsync(clientID: mcpClientID)
             .filter { terminal in
                 guard let alias = terminal["serverAlias"] as? String else { return false }
                 return listedAliases.contains(alias)
@@ -1126,17 +1270,17 @@ final class MCPStdioServer {
         return toolResult(try jsonText(["terminals": terminals]))
     }
 
-    private func terminalExec(_ arguments: [String: Any]) throws -> [String: Any] {
+    private func terminalExec(_ arguments: [String: Any]) async throws -> [String: Any] {
         let terminalID = try requiredString("terminalId", in: arguments)
         let command = try requiredString("command", in: arguments)
-        let session = try terminalSession(forTerminalID: terminalID)
+        let session = try await terminalSession(forTerminalID: terminalID)
         _ = try authorizeLegacy(
             tool: .terminalExec,
             session: session
         )
         let timeout = boundedTimeout(arguments["timeoutSeconds"], defaultSeconds: 60)
         let maxBytes = boundedByteLimit(arguments["maxOutputBytes"], defaultBytes: 1_048_576)
-        let result = try terminalBridgeClient.executeTerminal(
+        let result = try await terminalBridgeClient.executeTerminalAsync(
             terminalID: terminalID,
             command: command,
             timeoutSeconds: timeout,
@@ -1146,15 +1290,15 @@ final class MCPStdioServer {
         return toolResult(try jsonText(result))
     }
 
-    private func terminalRead(_ arguments: [String: Any]) throws -> [String: Any] {
+    private func terminalRead(_ arguments: [String: Any]) async throws -> [String: Any] {
         let terminalID = try requiredString("terminalId", in: arguments)
-        let session = try terminalSession(forTerminalID: terminalID)
+        let session = try await terminalSession(forTerminalID: terminalID)
         _ = try authorizeLegacy(
             tool: .terminalRead,
             session: session
         )
         let maxBytes = boundedByteLimit(arguments["maxOutputBytes"], defaultBytes: 16_384)
-        let result = try terminalBridgeClient.readTerminal(
+        let result = try await terminalBridgeClient.readTerminalAsync(
             terminalID: terminalID,
             maxOutputBytes: maxBytes,
             clientID: mcpClientID
@@ -1176,7 +1320,7 @@ final class MCPStdioServer {
 
         let started = Date()
         let launchedGUI = try await ensureGUIBridgeAvailable(waitSeconds: waitSeconds)
-        var result = try terminalBridgeClient.openTerminal(
+        var result = try await terminalBridgeClient.openTerminalAsync(
             serverAlias: session.effectiveMCPAlias,
             waitSeconds: waitSeconds,
             clientID: mcpClientID
@@ -1198,7 +1342,7 @@ final class MCPStdioServer {
             ?? Int(ProcessInfo.processInfo.systemUptime * 1_000)
                 + max(1, Int(ceil(waitSeconds * 1_000)))
         do {
-            _ = try terminalBridgeClient.listOpenTerminals(
+            _ = try await terminalBridgeClient.listOpenTerminalsAsync(
                 deadlineUptimeMilliseconds: deadlineUptimeMilliseconds
             )
             return false
@@ -1216,7 +1360,7 @@ final class MCPStdioServer {
         var lastError: Error?
         while deadlineUptimeMilliseconds > Int(ProcessInfo.processInfo.systemUptime * 1_000) {
             do {
-                _ = try terminalBridgeClient.listOpenTerminals(
+                _ = try await terminalBridgeClient.listOpenTerminalsAsync(
                     deadlineUptimeMilliseconds: deadlineUptimeMilliseconds
                 )
                 return true
@@ -1426,8 +1570,8 @@ final class MCPStdioServer {
         return session
     }
 
-    private func terminalSession(forTerminalID terminalID: String) throws -> RemoteSession {
-        let terminals = try terminalBridgeClient.listOpenTerminals(clientID: mcpClientID)
+    private func terminalSession(forTerminalID terminalID: String) async throws -> RemoteSession {
+        let terminals = try await terminalBridgeClient.listOpenTerminalsAsync(clientID: mcpClientID)
         guard let terminal = terminals.first(where: { $0["terminalId"] as? String == terminalID }),
               let alias = terminal["serverAlias"] as? String,
               let session = try enabledTerminalSessions().first(where: {
@@ -1475,12 +1619,16 @@ final class MCPStdioServer {
             if session.mcpAlwaysAllowTerminalControl {
                 capabilities.append("persistent_terminal_control")
             }
+            if session.connectionType == .ssh && session.mcpAllowSudo {
+                capabilities.append("sudo")
+            }
             var payload: [String: Any] = [
                 "alias": session.effectiveMCPAlias,
                 "name": session.name,
                 "connectionType": session.connectionType.rawValue,
                 "address": session.address,
                 "persistentMCPControl": session.mcpAlwaysAllowTerminalControl,
+                "sudoAllowed": session.connectionType == .ssh && session.mcpAllowSudo,
                 "capabilities": capabilities
             ]
             if session.connectionType == .ssh {
@@ -1667,7 +1815,20 @@ final class MCPStdioServer {
         #endif
     }
 
-    private func audit(tool: String, session: RemoteSession, summary _: String, exitCode: Int, truncated: Bool, started: Date, finished: Date) {
+    private func audit(tool: String, session: RemoteSession, summary: String, exitCode: Int, truncated: Bool, started: Date, finished: Date) {
+        let durationMs = max(0, Int(finished.timeIntervalSince(started) * 1_000))
+        aiActivityStore?.recordCompletedEvent(
+            serverAlias: session.effectiveMCPAlias,
+            clientID: mcpClientID,
+            toolName: tool,
+            summary: summary,
+            outputPreview: exitCode == 0
+                ? (truncated ? "Completed (output truncated)" : "Completed")
+                : "Exited with status \(exitCode)",
+            status: exitCode == 0 ? .succeeded(exitCode: exitCode) : .failed(exitCode: exitCode, message: nil),
+            durationMs: durationMs,
+            startedAt: started
+        )
         MCPAuditRecordPolicy.purgeExpired(in: modelContext, now: finished)
         modelContext.insert(MCPAuditEntry(
             clientID: mcpClientID,
@@ -1697,7 +1858,7 @@ final class MCPStdioServer {
             tool("jts_write_file", "Write a remote file atomically.", ["server": stringSchema("MCP server alias"), "path": stringSchema("Remote path"), "content": stringSchema("Content"), "encoding": stringSchema("utf8 or base64"), "createParents": booleanSchema("Create parent directories"), "mode": stringSchema("Optional chmod mode")], required: ["server", "path", "content"]),
             tool("jts_upload_file", "Upload a local file or directory to an MCP-enabled SSH server using the same SFTP transfer path as the Files workspace.", [
                 "server": stringSchema("MCP server alias"),
-                "localPath": stringSchema("Local source file or directory path. ~/Downloads, ~/Pictures, ~/Music and ~/Movies are available by default; other folders may require access in JTS Terminal."),
+                "localPath": stringSchema("Local source file or directory path. ~/Downloads is available by default; other folders may require access in JTS Terminal."),
                 "remotePath": stringSchema("Remote destination path"),
                 "recursive": booleanSchema("Set true to upload a directory recursively"),
                 "resume": booleanSchema("Resume a partial single-file upload when supported")
@@ -1705,7 +1866,7 @@ final class MCPStdioServer {
             tool("jts_download_file", "Download a remote file or directory from an MCP-enabled SSH server using the same SFTP transfer path as the Files workspace.", [
                 "server": stringSchema("MCP server alias"),
                 "remotePath": stringSchema("Remote source file or directory path"),
-                "localPath": stringSchema("Local destination path. Use ~/Downloads for a destination available by default; ~/Pictures, ~/Music and ~/Movies are also supported without a folder grant."),
+                "localPath": stringSchema("Local destination path. Use ~/Downloads for a destination available by default; other folders may require access in JTS Terminal."),
                 "recursive": booleanSchema("Set true to download a directory recursively"),
                 "resume": booleanSchema("Resume a partial single-file download when supported"),
                 "createParents": booleanSchema("Create missing local parent directories before downloading"),
@@ -1721,18 +1882,30 @@ final class MCPStdioServer {
                 "waitSeconds": numberSchema("Optional seconds to wait for the GUI bridge and terminal process startup"),
                 "requireMCPControl": booleanSchema("Require persistent MCP Control so the opened pane can be used by jts_terminal_exec")
             ], required: ["server"]),
-            tool("jts_terminal_exec", "Run a queued shell command inside an authorized open JTS Terminal session, preserving that terminal's current shell identity.", [
+            tool("jts_terminal_exec", "Run a queued shell command inside an authorized open JTS Terminal session, preserving that terminal's current shell identity. The result includes a requestId; the pane transcript labels each request block with its short displayId.", [
                 "terminalId": stringSchema("Authorized terminal ID from jts_list_open_terminals. Choose it by matching the desired mcpName."),
                 "command": stringSchema("Shell command to run in the open terminal"),
                 "timeoutSeconds": numberSchema("Optional timeout in seconds"),
                 "maxOutputBytes": numberSchema("Optional stdout byte limit")
             ], required: ["terminalId", "command"]),
-            tool("jts_terminal_read", "Read recent transcript text from an authorized open JTS Terminal session without sending input.", [
+            tool("jts_terminal_read", "Read recent transcript text from an authorized open JTS Terminal session without sending input. MCP request blocks include their short displayId.", [
                 "terminalId": stringSchema("Authorized terminal ID from jts_list_open_terminals. Choose it by matching the desired mcpName."),
                 "maxOutputBytes": numberSchema("Optional transcript byte limit")
             ], required: ["terminalId"])
         ]
         #if ENABLE_RDP_2
+        definitions.append(tool(
+            Self.sudoExecToolName,
+            "Run a command through sudo -S on an MCP-enabled SSH server. Requires 'Allow AI sudo commands', a separate sudo password or a saved SSH password. The password is sent only to sudo over the SSH channel's stdin and is never returned, logged, or audited; the command's stdin is /dev/null.",
+            [
+                "server": stringSchema("MCP server alias"),
+                "command": stringSchema("Remote shell command to run with sudo"),
+                "cwd": stringSchema("Optional remote working directory"),
+                "timeoutSeconds": numberSchema("Optional timeout in seconds"),
+                "maxOutputBytes": numberSchema("Optional stdout/stderr byte limit")
+            ],
+            required: ["server", "command"]
+        ))
         definitions += WindowsMCPToolRegistry.definitions
         definitions += CompanionDeviceMCPRegistry.definitions
         #endif
@@ -1811,12 +1984,7 @@ final class MCPStdioServer {
     }
 
     private func expandedLocalPath(_ value: String) -> String {
-        if value == "~" { return MCPClientHostEnvironment.accountHomeDirectory().path }
-        if value.hasPrefix("~/") {
-            return MCPClientHostEnvironment.accountHomeDirectory()
-                .appendingPathComponent(String(value.dropFirst(2))).path
-        }
-        return (value as NSString).expandingTildeInPath
+        MCPClientHostEnvironment.expandingTilde(in: value)
     }
 
     private func createParentDirectoryIfNeeded(forLocalPath path: String) throws {

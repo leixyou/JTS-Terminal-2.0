@@ -6,13 +6,22 @@ import Foundation
 final class PinnedTLSEngine {
     private let handle: OpaquePointer
 
-    init(identity: RelayIdentity, peerSPKI: Data, allowTLS12: Bool, server: Bool = false) throws {
+    init(identity: RelayIdentity, peerSPKI: Data?, allowTLS12: Bool, server: Bool = false,
+         alpn: String = "jts-relay-v1", requirePeerCert: Bool = true) throws {
         let key = identity.privateKeyDER
-        let pin = Data(SHA256.hash(data: peerSPKI))
-        let pointer = key.withUnsafeBytes { keyBytes in
-            pin.withUnsafeBytes { pinBytes in
-                jts_tls_create(keyBytes.bindMemory(to: UInt8.self).baseAddress, key.count,
-                    pinBytes.bindMemory(to: UInt8.self).baseAddress, allowTLS12 ? 1 : 0, server ? 1 : 0)
+        let pin = peerSPKI.map { Data(SHA256.hash(data: $0)) }
+        let pointer: OpaquePointer? = alpn.withCString { alpnPointer in
+            key.withUnsafeBytes { keyBytes in
+                if let pin {
+                    return pin.withUnsafeBytes { pinBytes in
+                        jts_tls_create_ex(keyBytes.bindMemory(to: UInt8.self).baseAddress, key.count,
+                            pinBytes.bindMemory(to: UInt8.self).baseAddress, allowTLS12 ? 1 : 0,
+                            server ? 1 : 0, alpnPointer, requirePeerCert ? 1 : 0)
+                    }
+                } else {
+                    return jts_tls_create_ex(keyBytes.bindMemory(to: UInt8.self).baseAddress, key.count,
+                        nil, allowTLS12 ? 1 : 0, server ? 1 : 0, alpnPointer, requirePeerCert ? 1 : 0)
+                }
             }
         }
         guard let pointer else { throw CompanionTransportError.tlsUnavailable }

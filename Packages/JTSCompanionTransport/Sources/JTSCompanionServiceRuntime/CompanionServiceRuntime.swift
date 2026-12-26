@@ -22,7 +22,7 @@ public actor CompanionServiceRuntime {
     private var laneRuntime: CompanionLaneServiceRuntime?
 
     public init() {
-        factory = { try PinnedCompanionRuntimeSession($0) }
+        factory = { try CompanionRuntimeSessionFactory.make($0) }
         openTimeout = 50_000_000_000
         heartbeatInterval = 20_000_000_000
     }
@@ -50,6 +50,7 @@ public actor CompanionServiceRuntime {
             let payload: Data
             switch request.operation {
             case .open: payload = try await open(request)
+            case .enrollDirect: payload = try await enrollDirect(request)
             case .close:
                 _ = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCEmpty.self)
                 guard connectionID != nil else { return failure(request, "NOT_CONNECTED") }
@@ -92,6 +93,23 @@ public actor CompanionServiceRuntime {
         await laneRuntime?.invalidate(); laneRuntime = nil
         await shutdown(phase: "disconnected")
         seen.removeAll(keepingCapacity: false)
+    }
+
+    private func enrollDirect(_ request: CompanionIPCRequest) async throws -> Data {
+        guard connectionID == nil, !busy else { throw CompanionRuntimeErrors.alreadyOpened }
+        let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCDirectEnroll.self)
+        busy = true
+        defer { busy = false }
+        let reply = try await withThrowingTaskGroup(of: CompanionIPCDirectEnrollReply.self) { group in
+            group.addTask { try await DirectEnrollmentClient.poll(input) }
+            group.addTask { [openTimeout] in
+                try await Task.sleep(nanoseconds: min(openTimeout, 25_000_000_000))
+                throw CompanionRuntimeErrors.timedOut
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+        return try CompanionIPCCodec.encodePayload(reply)
     }
 
     private func open(_ request: CompanionIPCRequest) async throws -> Data {

@@ -136,8 +136,8 @@ enum RDPDesktopLocalNetworkDecisionPendingContent {
 
     static func detail(host: String, language: AppLanguage) -> String {
         language.localized(
-            "macOS has not finished the Local Network decision for this exact JTS Terminal build. Look for the system prompt, choose Allow, then check again. An enabled entry for another JTS Terminal copy does not authorize this build. RDP and Windows Companion contact only the saved host \(host); they do not scan the LAN or open an additional TCP/UDP listener.",
-            "macOS 尚未完成对当前这份 JTS Terminal 的本地网络授权决定。请在系统提示中选择“允许”，然后重新检测。其他 JTS Terminal 副本显示为已开启，并不代表当前构建已获授权。RDP 与 Windows Companion 只访问已保存的主机 \(host)，不会扫描局域网，也不会打开额外的 TCP/UDP 监听端口。"
+            "macOS has not finished the Local Network decision for this exact JTS Terminal build. Complete the macOS system prompt for this app copy, then check again. An enabled entry for another JTS Terminal copy does not authorize this build. RDP and Windows Companion contact only the saved host \(host); they do not scan the LAN or open an additional TCP/UDP listener.",
+            "macOS 尚未完成对当前这份 JTS Terminal 的本地网络权限决定。请先在 macOS 系统提示中完成当前副本的选择，然后再重新检测。其他 JTS Terminal 副本显示为已开启，并不代表当前构建已获授权。RDP 与 Windows Companion 只访问已保存的主机 \(host)，不会扫描局域网，也不会打开额外的 TCP/UDP 监听端口。"
         )
     }
 
@@ -1061,6 +1061,12 @@ struct RDPDesktopWorkspace: View {
             installation: presentation.companionInstallation
         ) {
         case .confirmInstallation:
+            if !WindowsCompanionSetupView.hasBundledInstaller {
+                return language.localized(
+                    "Open Windows Companion download and pairing setup",
+                    "打开 Windows Companion 下载与配对设置"
+                )
+            }
             if presentation.installCompanion == nil {
                 return language.localized(
                     "Show why Companion installation is unavailable",
@@ -1088,6 +1094,11 @@ struct RDPDesktopWorkspace: View {
         ) {
         case .confirmInstallation:
             isShowingCompanionInstallationProgress = false
+            guard WindowsCompanionSetupView.hasBundledInstaller else {
+                isShowingCompanionInstallConfirmation = false
+                isShowingCompanionSetup = true
+                return
+            }
             isShowingCompanionSetup = false
             guard presentation.installCompanion != nil else {
                 companionInstallUnavailableMessage = companionInstallUnavailableDetail

@@ -15,6 +15,8 @@ nonisolated enum MCPClientConfigurationEndpoint: String, Codable {
     case antigravity
     case grok
     case cursor
+    case geminiDesktop
+    case deepSeekHarness
 }
 
 nonisolated extension MCPClientKind {
@@ -26,12 +28,14 @@ nonisolated extension MCPClientKind {
             return .claudeDesktop
         case .claudeCLI:
             return .claudeCLI
-        case .antigravity:
-            return .antigravity
+        case .antigravity, .geminiDesktop:
+            return .geminiDesktop
         case .grokCLI:
             return .grok
         case .cursor:
             return .cursor
+        case .deepSeekHarness:
+            return .deepSeekHarness
         }
     }
 }
@@ -82,6 +86,24 @@ nonisolated enum MCPClientHostEnvironment {
 
         return fileManager.homeDirectoryForCurrentUser
             .standardizedFileURL
+    }
+
+    static func expandingTilde(
+        in path: String,
+        homeDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> String {
+        let home = homeDirectory ?? accountHomeDirectory(fileManager: fileManager)
+        if path == "~" {
+            return home.path
+        }
+        if path.hasPrefix("~/") {
+            let suffix = String(path.dropFirst(2))
+            return suffix.isEmpty
+                ? home.path
+                : home.appendingPathComponent(suffix).path
+        }
+        return (path as NSString).expandingTildeInPath
     }
 
     static func privateRegistrationRegistryURL(
@@ -257,8 +279,9 @@ nonisolated struct MCPClientConfigurationAccessStore {
                 userInfo: [NSFilePathErrorKey: standardizedURL.path]
             )
         }
+        let bookmarkOptions: URL.BookmarkCreationOptions = AppSandboxRuntime.isSandboxed ? [.withSecurityScope] : []
         let bookmarkData = try standardizedScopeURL.bookmarkData(
-            options: [.withSecurityScope],
+            options: bookmarkOptions,
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
@@ -321,11 +344,13 @@ nonisolated struct MCPClientConfigurationAccessStore {
         }
 
         var isStale = false
+        let isSandboxed = AppSandboxRuntime.isSandboxed
+        let resolveOptions: URL.BookmarkResolutionOptions = isSandboxed ? [.withSecurityScope] : []
         let resolvedScopeURL: URL
         do {
             resolvedScopeURL = try URL(
                 resolvingBookmarkData: storedRecord.bookmarkData,
-                options: [.withSecurityScope],
+                options: resolveOptions,
                 relativeTo: nil,
                 bookmarkDataIsStale: &isStale
             ).standardizedFileURL
@@ -333,7 +358,7 @@ nonisolated struct MCPClientConfigurationAccessStore {
             return .accessRequired(path: storedRecord.path)
         }
 
-        let didStartAccess = resolvedScopeURL.startAccessingSecurityScopedResource()
+        let didStartAccess = isSandboxed ? resolvedScopeURL.startAccessingSecurityScopedResource() : false
         defer {
             if didStartAccess {
                 resolvedScopeURL.stopAccessingSecurityScopedResource()

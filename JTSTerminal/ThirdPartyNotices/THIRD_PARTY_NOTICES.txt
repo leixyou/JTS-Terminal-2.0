@@ -1,0 +1,47 @@
+JTS Terminal — Third-Party Open Source Software Notices
+=======================================================
+
+JTS Terminal incorporates the following third-party open-source components.
+Full upstream license texts for FreeRDP, OpenSSL, and SwiftTerm are also
+included as separate files in the application bundle.
+
+1. FreeRDP (3.31.1)
+   License: Apache License 2.0 (see FreeRDP-Apache-2.0.txt and FreeRDP-cpufeatures-NOTICE.txt)
+   https://github.com/FreeRDP/FreeRDP
+
+2. OpenSSL (3.6.4)
+   License: Apache License 2.0 (see OpenSSL-Apache-2.0.txt)
+   https://www.openssl.org/
+
+3. SwiftTerm (1.13.0)
+   License: MIT License (see SwiftTerm-MIT.txt)
+   Copyright (c) 2019-2022 Miguel de Icaza
+   https://github.com/migueldeicaza/SwiftTerm
+
+4. Citadel
+   License: MIT License
+   Copyright (c) Orlandos / Joannis Orlandos
+   https://github.com/orlandos-nl/Citadel
+
+5. SwiftNIO (swift-nio 2.x) & SwiftNIO SSH (swift-nio-ssh)
+   License: Apache License 2.0
+   Copyright (c) Apple Inc. and the SwiftNIO project authors
+   https://github.com/apple/swift-nio
+   https://github.com/apple/swift-nio-ssh
+
+6. Swift Crypto (swift-crypto 3.x) & Swift Certificates / ASN.1 (swift-asn1)
+   License: Apache License 2.0
+   Copyright (c) Apple Inc. and the Swift project authors
+   https://github.com/apple/swift-crypto
+   https://github.com/apple/swift-asn1
+
+7. Swift Collections (swift-collections), Swift Atomics (swift-atomics),
+   Swift Log (swift-log), Swift System (swift-system), and
+   Swift Argument Parser (swift-argument-parser)
+   License: Apache License 2.0
+   Copyright (c) Apple Inc. and the Swift project authors
+
+8. BigInt (5.x)
+   License: MIT License
+   Copyright (c) Károly Lőrentey
+   https://github.com/attaswift/BigInt

@@ -114,20 +114,56 @@ final class CompanionDevicesModel {
 
     func connect(deviceID: UUID? = nil, authorize: (() throws -> Void)? = nil) async {
         guard loaded, storeError == nil, !storeBusy, let id = deviceID ?? selectedID,
-              snapshot?.devices.contains(where: { $0.id == id && $0.revokedAt == nil }) == true,
+              let device = snapshot?.devices.first(where: { $0.id == id && $0.revokedAt == nil }),
               let route = routes[id], !route.hasRoute, let token = route.begin() else { return }
         defer { route.finish(token) }
-        let client = makeConnection(); route.connection = client
-        do {
-            let configuration = try await trustedConfiguration(route, token: token)
-            try authorize?()
-            let state = try await client.open(configuration)
-            _ = try await trustedConfiguration(route, token: token)
-            try authorize?()
-            try state.validate()
-            guard state.phase == "connected" else { throw CompanionClientError.invalidReply }
-            route.hasRoute = true; route.openedAt = Date()
-        } catch { await client.invalidate(); failed(error, route: route, token: token) }
+
+        let candidateRoutes: [CompanionResolvedRoute]
+        switch device.transportPreference {
+        case .direct:
+            candidateRoutes = device.hasDirect ? [.direct] : []
+        case .relay:
+            candidateRoutes = device.hasRelay ? [.relay] : []
+        case .autoDirectFirst:
+            var list: [CompanionResolvedRoute] = []
+            if device.hasDirect { list.append(.direct) }
+            if device.hasRelay { list.append(.relay) }
+            candidateRoutes = list
+        }
+        guard !candidateRoutes.isEmpty else {
+            failed(CompanionDeviceError.invalidInput, route: route, token: token)
+            return
+        }
+
+        var lastError: Error?
+        for chosenRoute in candidateRoutes {
+            let client = makeConnection()
+            route.connection = client
+            do {
+                let configuration = try await trustedConfiguration(route, token: token, overrideRoute: chosenRoute)
+                try authorize?()
+                let state = try await client.open(configuration)
+                _ = try await trustedConfiguration(route, token: token, overrideRoute: chosenRoute)
+                try authorize?()
+                try state.validate()
+                guard state.phase == "connected" else { throw CompanionClientError.invalidReply }
+                route.hasRoute = true
+                route.activeResolvedRoute = chosenRoute
+                route.openedAt = Date()
+                return
+            } catch {
+                await client.invalidate()
+                if route.connection as AnyObject === client as AnyObject {
+                    route.connection = nil
+                }
+                lastError = error
+                // Never fall back on revoked trust, cancellation, or authorization rejection.
+                if error is CancellationError || (error as? CompanionDeviceError) == .deviceRevoked {
+                    break
+                }
+            }
+        }
+        failed(lastError ?? CompanionClientError.invalidReply, route: route, token: token)
     }
 
     func checkGrant(_ text: String, deviceID: UUID? = nil, authorize: (() throws -> Void)? = nil) async {
@@ -150,9 +186,13 @@ final class CompanionDevicesModel {
     }
 
     /// Re-reads encrypted trust for every independent lane; never exports private material to MCP.
-    func relayConfiguration(deviceID: UUID, grantID: UUID? = nil) async throws -> CompanionIPCOpen {
+    func relayConfiguration(deviceID: UUID, grantID: UUID? = nil,
+                            overrideRoute: CompanionResolvedRoute? = nil) async throws -> CompanionIPCOpen {
         try await revocations?.requireAllowed(deviceID: deviceID, grantID: grantID)
-        return try await withRegistry { try await registry.openConfiguration(deviceID: deviceID) }
+        let activeRoute = overrideRoute ?? routes[deviceID]?.activeResolvedRoute
+        return try await withRegistry {
+            try await registry.openConfiguration(deviceID: deviceID, overrideRoute: activeRoute)
+        }
     }
 
     func enrollmentClient(relayOrigin: String) async throws -> EnrollmentClient {
@@ -189,9 +229,11 @@ final class CompanionDevicesModel {
         return selectedID
     }
 
-    func trustedConfiguration(_ route: CompanionDeviceRoute, token: UUID) async throws -> CompanionIPCOpen {
+    func trustedConfiguration(_ route: CompanionDeviceRoute, token: UUID,
+                              overrideRoute: CompanionResolvedRoute? = nil) async throws -> CompanionIPCOpen {
         guard route.generation == token else { throw CancellationError() }
-        let configuration = try await relayConfiguration(deviceID: route.deviceID, grantID: route.verifiedGrant)
+        let configuration = try await relayConfiguration(deviceID: route.deviceID, grantID: route.verifiedGrant,
+                                                         overrideRoute: overrideRoute)
         guard route.generation == token else { throw CancellationError() }
         return configuration
     }
@@ -208,12 +250,16 @@ final class CompanionDevicesModel {
         return try await body()
     }
 
-    func applyRelaySnapshot(_ value: CompanionDeviceSnapshot, changedIDs: [UUID]) {
+    func applyDirectSnapshot(_ value: CompanionDeviceSnapshot, changedIDs: [UUID], selectID: UUID? = nil) {
         snapshot = value
+        for device in value.devices where routes[device.id] == nil {
+            routes[device.id] = CompanionDeviceRoute(deviceID: device.id)
+        }
         for id in changedIDs {
             routes[id]?.disconnect()
             NotificationCenter.default.post(name: .jtsCompanionDeviceTrustChanged, object: id)
         }
+        if let selectID { selectedID = selectID }
     }
 
     func failed(_ error: Error, route: CompanionDeviceRoute, token: UUID) {
@@ -226,7 +272,7 @@ final class CompanionDevicesModel {
             : error is CompanionDeviceError ? "DEVICE_STORE_UNAVAILABLE" : "CONTROL_CONNECTION_FAILED"
     }
 
-    private func storeFailed(_ error: Error) {
+    func storeFailed(_ error: Error) {
         if let failure = error as? CompanionDeviceError {
             switch failure {
             case .invalidInput: storeError = "INVALID_DEVICE_DETAILS"; return

@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "JTS Terminal connects only to the SSH servers, Windows RDP and Mac desktops, and relay stations you explicitly configure. It does not browse or scan the local network. User-started SSH tunnels and Screen Sharing loopback bridges listen only on loopback or explicitly configured addresses.";
+"NSHumanReadableCopyright" = "Copyright © 2026 JTS Terminal. All rights reserved.";

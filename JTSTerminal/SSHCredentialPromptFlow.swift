@@ -21,6 +21,13 @@ struct SSHCredentialPromptDescriptor: Identifiable, Equatable, Sendable {
     enum Reason: Equatable, Sendable {
         case missingSavedPassword
         case rejectedSavedPassword
+        /// The profile names a private key that local inspection proves
+        /// OpenSSH will discard (wrong mode/owner, `.ppk`, unreadable, or a
+        /// missing file). No handshake is attempted; the sheet explains why.
+        case identityFileUnusable
+        /// The configured key was actually tried and the server did not accept
+        /// it. OpenSSH's own output is preserved on the test result.
+        case keyFileAuthenticationFailed
     }
 
     let id: UUID

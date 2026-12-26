@@ -113,7 +113,8 @@ struct AppStoreReadinessTests {
     }
 
     @Test func identityFileAccessKeysMatchTheSSHArgumentPath() {
-        let home = NSHomeDirectory()
+        let home = MCPClientHostEnvironment.accountHomeDirectory().path
+        #expect(!home.contains("/Library/Containers/"))
         #expect(SSHIdentityFileAccess.storageKey(for: "  ") == nil)
         #expect(SSHIdentityFileAccess.storageKey(for: "~/.ssh/id_ed25519") == home + "/.ssh/id_ed25519")
         #expect(SSHIdentityFileAccess.storageKey(for: "/Users/example/.ssh/../.ssh/id_rsa ") == "/Users/example/.ssh/id_rsa")

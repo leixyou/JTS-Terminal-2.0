@@ -7,8 +7,11 @@ import JTSRelayEnrollment
 
 struct CompanionEnrollmentView: View {
     let language: AppLanguage
+    var embedded: Bool = false
     @State var model: CompanionEnrollmentModel = .shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
     @State private var relay = ""
     @State private var compatibility = false
     @State private var selected: String?
@@ -81,7 +84,9 @@ struct CompanionEnrollmentView: View {
                     .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
             HStack { if model.busy { ProgressView().controlSize(.small) }; Spacer(); Button(t("Done", "完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.padding(24).frame(width: 620)
+        }.padding(embedded ? 18 : 24)
+        .frame(width: embedded ? nil : 620)
+        .background(palette.windowBackground)
         .task {
             do { try await model.refresh(); selected = model.records.last?.id }
             catch { model.present(error) }

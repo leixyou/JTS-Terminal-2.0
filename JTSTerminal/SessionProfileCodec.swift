@@ -29,6 +29,7 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
     var rdpProfile: RDPConnectionProfile?
     var mcpEnabled: Bool
     var mcpAlwaysAllowTerminalControl: Bool
+    var mcpAllowSudo: Bool
     var mcpAlias: String
 
     private enum CodingKeys: String, CodingKey {
@@ -47,6 +48,7 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
         case rdpProfile
         case mcpEnabled
         case mcpAlwaysAllowTerminalControl
+        case mcpAllowSudo
         case mcpAlias
     }
 
@@ -65,6 +67,9 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
         self.rdpProfile = session.connectionType == .rdp ? session.rdpProfile : nil
         self.mcpEnabled = session.mcpEnabled
         self.mcpAlwaysAllowTerminalControl = session.mcpAlwaysAllowTerminalControl
+        self.mcpAllowSudo = session.mcpEnabled
+            && session.connectionType == .ssh
+            && session.mcpAllowSudo
         self.mcpAlias = session.mcpAlias
     }
 
@@ -83,6 +88,7 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
         rdpProfile: RDPConnectionProfile? = nil,
         mcpEnabled: Bool = false,
         mcpAlwaysAllowTerminalControl: Bool = false,
+        mcpAllowSudo: Bool = false,
         mcpAlias: String = ""
     ) {
         self.id = id
@@ -99,6 +105,9 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
         self.rdpProfile = connectionType == .rdp ? (rdpProfile ?? RDPConnectionProfile()) : nil
         self.mcpEnabled = mcpEnabled
         self.mcpAlwaysAllowTerminalControl = mcpAlwaysAllowTerminalControl
+        self.mcpAllowSudo = mcpEnabled
+            && connectionType == .ssh
+            && mcpAllowSudo
         self.mcpAlias = mcpAlias
     }
 
@@ -126,10 +135,14 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
             : nil
         let decodedMCPEnabled = try container.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? false
         let decodedPersistentMCPControl = try container.decodeIfPresent(Bool.self, forKey: .mcpAlwaysAllowTerminalControl) ?? false
+        let decodedMCPAllowSudo = try container.decodeIfPresent(Bool.self, forKey: .mcpAllowSudo) ?? false
         mcpEnabled = resolvedConnectionType.isSupported && connectionType != .macDesktop && decodedMCPEnabled
         mcpAlwaysAllowTerminalControl = mcpEnabled &&
             connectionType != .rdp &&
             decodedPersistentMCPControl
+        mcpAllowSudo = mcpEnabled
+            && connectionType == .ssh
+            && decodedMCPAllowSudo
         mcpAlias = try container.decodeIfPresent(String.self, forKey: .mcpAlias) ?? ""
     }
 
@@ -149,6 +162,7 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
         try container.encodeIfPresent(rdpProfile, forKey: .rdpProfile)
         try container.encode(mcpEnabled, forKey: .mcpEnabled)
         try container.encode(mcpAlwaysAllowTerminalControl, forKey: .mcpAlwaysAllowTerminalControl)
+        try container.encode(mcpAllowSudo, forKey: .mcpAllowSudo)
         try container.encode(mcpAlias, forKey: .mcpAlias)
     }
 
@@ -171,6 +185,9 @@ nonisolated struct RemoteSessionProfile: Codable, Equatable, Identifiable {
         session.mcpAlwaysAllowTerminalControl = session.mcpEnabled &&
             connectionType != .rdp &&
             mcpAlwaysAllowTerminalControl
+        // An imported profile never enables AI sudo. The user must explicitly
+        // enable elevation on this Mac after reviewing the saved SSH password.
+        session.mcpAllowSudo = false
         session.mcpAlias = mcpAlias
         if let rdpProfile {
             try? session.setRDPProfile(rdpProfile)

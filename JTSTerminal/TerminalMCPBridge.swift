@@ -103,12 +103,17 @@ nonisolated struct TerminalMCPCommandRequest {
 }
 
 nonisolated struct TerminalMCPCommandResult: Equatable {
+    let requestID: UUID
     let exitCode: Int
     let stdout: String
     let truncated: Bool
     let durationMs: Int
     let timedOut: Bool
     let didWriteCommandBytes: Bool
+
+    var displayID: String {
+        String(requestID.uuidString.prefix(8)).lowercased()
+    }
 }
 
 nonisolated enum TerminalMCPCommandEnvelope {
@@ -1119,6 +1124,207 @@ nonisolated struct TerminalMCPBridgeClient {
     var runtimeRoot: URL?
     var fileManager: FileManager = .default
 
+    init(
+        runtimeRoot: URL? = nil,
+        fileManager: FileManager = .default
+    ) {
+        self.runtimeRoot = runtimeRoot
+        self.fileManager = fileManager
+    }
+
+    @MainActor
+    func listOpenTerminalsAsync(
+        clientID: String? = nil,
+        deadlineUptimeMilliseconds: Int? = nil
+    ) async throws -> [[String: Any]] {
+        var params: [String: Any] = [:]
+        if let clientID { params["clientId"] = clientID }
+        let result = try await requestAsync(
+            method: "list_open_terminals",
+            params: params,
+            deadlineUptimeMilliseconds: deadlineUptimeMilliseconds
+        )
+        guard let root = result as? [String: Any],
+              let terminals = root["terminals"] as? [[String: Any]] else {
+            throw TerminalMCPBridgeError.invalidResponse
+        }
+        return terminals
+    }
+
+    @MainActor
+    func executeTerminalAsync(
+        terminalID: String,
+        command: String,
+        timeoutSeconds: TimeInterval,
+        maxOutputBytes: Int,
+        clientID: String? = nil
+    ) async throws -> [String: Any] {
+        var params: [String: Any] = [
+            "terminalId": terminalID,
+            "command": command,
+            "timeoutSeconds": timeoutSeconds,
+            "maxOutputBytes": maxOutputBytes,
+        ]
+        if let clientID { params["clientId"] = clientID }
+        let result = try await requestAsync(
+            method: "terminal_exec",
+            params: params
+        )
+        guard let dictionary = result as? [String: Any] else {
+            throw TerminalMCPBridgeError.invalidResponse
+        }
+        return dictionary
+    }
+
+    @MainActor
+    func readTerminalAsync(
+        terminalID: String,
+        maxOutputBytes: Int,
+        clientID: String? = nil
+    ) async throws -> [String: Any] {
+        var params: [String: Any] = [
+            "terminalId": terminalID,
+            "maxOutputBytes": maxOutputBytes,
+        ]
+        if let clientID { params["clientId"] = clientID }
+        let result = try await requestAsync(
+            method: "terminal_read",
+            params: params
+        )
+        guard let dictionary = result as? [String: Any] else {
+            throw TerminalMCPBridgeError.invalidResponse
+        }
+        return dictionary
+    }
+
+    @MainActor
+    func openTerminalAsync(
+        serverAlias: String,
+        waitSeconds: TimeInterval,
+        clientID: String? = nil
+    ) async throws -> [String: Any] {
+        var params: [String: Any] = [
+            "server": serverAlias,
+            "waitSeconds": waitSeconds,
+        ]
+        if let clientID { params["clientId"] = clientID }
+        let result = try await requestAsync(
+            method: "open_terminal",
+            params: params
+        )
+        guard let dictionary = result as? [String: Any] else {
+            throw TerminalMCPBridgeError.invalidResponse
+        }
+        return dictionary
+    }
+
+    @MainActor
+    func invokeDeviceToolAsync(
+        _ toolName: String,
+        targetID: String,
+        arguments: [String: Any]
+    ) async throws -> [String: Any] {
+        let result = try await requestAsync(
+            method: "device_tool",
+            params: ["tool": toolName, "targetId": targetID, "arguments": arguments]
+        )
+        guard let value = result as? [String: Any] else {
+            throw TerminalMCPBridgeError.invalidResponse
+        }
+        return value
+    }
+
+    @MainActor
+    func discoverDeviceRoutesAsync(
+        clientID: String,
+        displayIdentity: String
+    ) async throws -> [[String: Any]] {
+        let result = try await requestAsync(
+            method: "device_discovery",
+            params: ["_jtsClientID": clientID, "_jtsClientDisplayIdentity": displayIdentity]
+        )
+        guard let value = result as? [String: Any],
+              let routes = value["routes"] as? [[String: Any]] else {
+            throw TerminalMCPBridgeError.invalidResponse
+        }
+        return routes
+    }
+
+    @MainActor
+    func invokeWindowsToolAsync(
+        _ toolName: String,
+        targetID: String,
+        arguments: [String: Any]
+    ) async throws -> [String: Any] {
+        let result = try await requestAsync(
+            method: "windows_tool",
+            params: [
+                "tool": toolName,
+                "targetId": targetID,
+                "arguments": arguments,
+            ]
+        )
+        return try unwrapWindowsToolResult(result)
+    }
+
+    @MainActor
+    private func requestAsync(
+        method: String,
+        params: [String: Any],
+        deadlineUptimeMilliseconds: Int? = nil
+    ) async throws -> Any {
+        return try request(
+            method: method,
+            params: params,
+            deadlineUptimeMilliseconds: deadlineUptimeMilliseconds
+        )
+    }
+
+    private func unwrapWindowsToolResult(_ result: Any) throws -> [String: Any] {
+        guard var dictionary = result as? [String: Any] else {
+            throw TerminalMCPBridgeError.invalidResponse
+        }
+        if let rawHandoff = dictionary["pngHandoff"] {
+            guard dictionary["pngBase64"] == nil,
+                  let handoffDictionary = rawHandoff as? [String: Any],
+                  let handoff = TerminalMCPBridgeImageHandoffDescriptor(
+                      dictionary: handoffDictionary
+                  ) else {
+                throw TerminalMCPBridgeError.invalidResponse
+            }
+            dictionary.removeValue(forKey: "pngHandoff")
+            dictionary["_jtsPNGData"] = try TerminalMCPBridgeImageHandoff.consume(
+                handoff,
+                runtimeRoot: runtimeRoot,
+                fileManager: fileManager
+            )
+        }
+        return dictionary
+    }
+
+    private static func unwrapBridgeResponse(_ response: [String: Any]) throws -> Any {
+        if response["ok"] as? Bool == true {
+            return response["result"] ?? [:]
+        }
+        #if ENABLE_RDP_2
+        if let error = response["windowsError"] as? [String: Any],
+           let rawCode = error["code"] as? String,
+           let code = WindowsMCPToolError.Code(rawValue: rawCode),
+           let message = error["message"] as? String {
+            throw WindowsMCPToolError(
+                code: code,
+                message: message,
+                details: error["details"] as? [String: Any] ?? [:]
+            )
+        }
+        #endif
+        let message = (response["error"] as? String) ?? "MCP terminal bridge request failed."
+        if message == TerminalMCPBridgeError.unauthorized.localizedDescription {
+            throw TerminalMCPBridgeError.unauthorized
+        }
+        throw TerminalMCPBridgeError.bridgeError(message)
+    }
+
     func listOpenTerminals(
         clientID: String? = nil,
         deadlineUptimeMilliseconds: Int? = nil
@@ -1226,25 +1432,7 @@ nonisolated struct TerminalMCPBridgeClient {
                 "arguments": arguments,
             ]
         )
-        guard var dictionary = result as? [String: Any] else {
-            throw TerminalMCPBridgeError.invalidResponse
-        }
-        if let rawHandoff = dictionary["pngHandoff"] {
-            guard dictionary["pngBase64"] == nil,
-                  let handoffDictionary = rawHandoff as? [String: Any],
-                  let handoff = TerminalMCPBridgeImageHandoffDescriptor(
-                      dictionary: handoffDictionary
-                  ) else {
-                throw TerminalMCPBridgeError.invalidResponse
-            }
-            dictionary.removeValue(forKey: "pngHandoff")
-            dictionary["_jtsPNGData"] = try TerminalMCPBridgeImageHandoff.consume(
-                handoff,
-                runtimeRoot: runtimeRoot,
-                fileManager: fileManager
-            )
-        }
-        return dictionary
+        return try unwrapWindowsToolResult(result)
     }
 
     private func request(
@@ -1344,26 +1532,7 @@ nonisolated struct TerminalMCPBridgeClient {
             }
             throw error
         }
-        if response["ok"] as? Bool == true {
-            return response["result"] ?? [:]
-        }
-        #if ENABLE_RDP_2
-        if let error = response["windowsError"] as? [String: Any],
-           let rawCode = error["code"] as? String,
-           let code = WindowsMCPToolError.Code(rawValue: rawCode),
-           let message = error["message"] as? String {
-            throw WindowsMCPToolError(
-                code: code,
-                message: message,
-                details: error["details"] as? [String: Any] ?? [:]
-            )
-        }
-        #endif
-        let message = (response["error"] as? String) ?? "MCP terminal bridge request failed."
-        if message == TerminalMCPBridgeError.unauthorized.localizedDescription {
-            throw TerminalMCPBridgeError.unauthorized
-        }
-        throw TerminalMCPBridgeError.bridgeError(message)
+        return try Self.unwrapBridgeResponse(response)
     }
 
     private func processIsAlive(pid: Int32) -> Bool {
@@ -1405,7 +1574,10 @@ nonisolated struct TerminalMCPBridgeClient {
 
 @MainActor
 final class TerminalMCPBridgeServer: ObservableObject {
+    @Published private(set) var isRunning = false
     private weak var terminalWorkspaceStore: TerminalWorkspaceStore?
+    private weak var aiActivityStore: AIActivityStore?
+    var activityStore: AIActivityStore? { aiActivityStore }
     private var modelContext: ModelContext?
     private var descriptor: TerminalMCPBridgeDescriptor?
     private var listenFD: Int32 = -1
@@ -1448,10 +1620,14 @@ final class TerminalMCPBridgeServer: ObservableObject {
 
     func start(
         terminalWorkspaceStore: TerminalWorkspaceStore,
-        modelContext: ModelContext
+        modelContext: ModelContext,
+        aiActivityStore: AIActivityStore? = nil
     ) {
         self.terminalWorkspaceStore = terminalWorkspaceStore
         self.modelContext = modelContext
+        if let aiActivityStore {
+            self.aiActivityStore = aiActivityStore
+        }
         guard listenFD < 0 else { return }
 
         do {
@@ -1478,6 +1654,7 @@ final class TerminalMCPBridgeServer: ObservableObject {
             )
             self.listenFD = fd
             self.descriptor = descriptor
+            self.isRunning = true
             acceptQueue.async { [weak self] in
                 self?.acceptLoop(listenFD: fd)
             }
@@ -1502,6 +1679,7 @@ final class TerminalMCPBridgeServer: ObservableObject {
             fileManager: fileManager
         )
         descriptor = nil
+        isRunning = false
     }
 
     private nonisolated func acceptLoop(listenFD: Int32) {
@@ -1668,23 +1846,54 @@ final class TerminalMCPBridgeServer: ObservableObject {
             )
         }
         let arguments = params["arguments"] as? [String: Any] ?? [:]
-        let response = try await RDPDesktopRuntimeStore.shared.handleMCP(
-            tool: tool,
-            target: target,
-            arguments: arguments
-        ).validated(for: tool, arguments: arguments)
-        var result: [String: Any] = ["structuredContent": response.structuredContent]
-        if let text = response.text {
-            result["text"] = text
+        let clientID = arguments["_jtsClientID"] as? String
+        let started = Date()
+        let activityID = aiActivityStore?.beginEvent(
+            serverAlias: target.effectiveMCPAlias,
+            clientID: clientID,
+            toolName: tool.rawValue,
+            summary: tool.rawValue,
+            startedAt: started
+        )
+        do {
+            let response = try await RDPDesktopRuntimeStore.shared.handleMCP(
+                tool: tool,
+                target: target,
+                arguments: arguments
+            ).validated(for: tool, arguments: arguments)
+            if let activityID {
+                let elapsed = Int(Date().timeIntervalSince(started) * 1_000)
+                aiActivityStore?.completeEvent(
+                    id: activityID,
+                    status: .succeeded(exitCode: nil),
+                    outputPreview: response.text ?? "Completed",
+                    durationMs: elapsed
+                )
+            }
+            var result: [String: Any] = ["structuredContent": response.structuredContent]
+            if let text = response.text {
+                result["text"] = text
+            }
+            if let pngData = response.pngData {
+                result["pngHandoff"] = try TerminalMCPBridgeImageHandoff.create(
+                    pngData: pngData,
+                    runtimeRoot: runtimeRoot,
+                    fileManager: fileManager
+                ).dictionary
+            }
+            return ["ok": true, "result": result]
+        } catch {
+            if let activityID {
+                let elapsed = Int(Date().timeIntervalSince(started) * 1_000)
+                aiActivityStore?.completeEvent(
+                    id: activityID,
+                    status: .failed(exitCode: nil, message: error.localizedDescription),
+                    outputPreview: error.localizedDescription,
+                    durationMs: elapsed
+                )
+            }
+            throw error
         }
-        if let pngData = response.pngData {
-            result["pngHandoff"] = try TerminalMCPBridgeImageHandoff.create(
-                pngData: pngData,
-                runtimeRoot: runtimeRoot,
-                fileManager: fileManager
-            ).dictionary
-        }
-        return ["ok": true, "result": result]
     }
     #endif
 
@@ -1693,8 +1902,10 @@ final class TerminalMCPBridgeServer: ObservableObject {
             throw TerminalMCPBridgeError.bridgeError("JTS Terminal workspace is not available.")
         }
         let alias = MCPAlias.normalized(try requiredString("server", in: params))
+        let clientID = params["clientId"] as? String
         let waitSeconds = min(max(TimeInterval(intValue(params["waitSeconds"]) ?? 20), 1), 60)
         let session = try authorizedSession(alias: alias)
+        let started = Date()
         guard let opened = terminalWorkspaceStore.openPreferredTerminal(for: session) else {
             throw TerminalMCPBridgeError.bridgeError("Server '\(alias)' does not support an interactive terminal.")
         }
@@ -1702,6 +1913,21 @@ final class TerminalMCPBridgeServer: ObservableObject {
         while Date() < deadline, !opened.processSession.isRunning {
             try await Task.sleep(for: .milliseconds(100))
         }
+
+        let elapsedMs = Int(Date().timeIntervalSince(started) * 1_000)
+        aiActivityStore?.recordCompletedEvent(
+            serverAlias: session.effectiveMCPAlias,
+            clientID: clientID,
+            toolName: "jts_open_terminal",
+            summary: opened.info.mcpName,
+            outputPreview: opened.processSession.isRunning
+                ? "AI shell ready (pid \(opened.processSession.pid.map(String.init) ?? "—"))"
+                : "AI shell opening…",
+            status: .succeeded(exitCode: nil),
+            durationMs: elapsedMs,
+            terminalID: opened.info.terminalID,
+            startedAt: started
+        )
 
         var terminal = opened.info.dictionary
         terminal["pid"] = opened.processSession.pid ?? NSNull()
@@ -1726,12 +1952,52 @@ final class TerminalMCPBridgeServer: ObservableObject {
         let maxBytes = boundedByteLimit(params["maxOutputBytes"], defaultBytes: 1_048_576)
         let attached = try attachedTerminal(id: terminalID)
         let started = Date()
-        let result = try await attached.processSession.runMCPCommand(
-            command: command,
-            timeoutSeconds: timeoutSeconds,
-            maxOutputBytes: maxBytes
+        let activityID = aiActivityStore?.beginEvent(
+            serverAlias: attached.info.serverAlias,
+            clientID: clientID,
+            toolName: "jts_terminal_exec",
+            summary: command,
+            terminalID: terminalID,
+            startedAt: started
         )
+        let result: TerminalMCPCommandResult
+        do {
+            result = try await attached.processSession.runMCPCommand(
+                command: command,
+                timeoutSeconds: timeoutSeconds,
+                maxOutputBytes: maxBytes
+            )
+        } catch {
+            if let activityID {
+                let elapsedMs = Int(Date().timeIntervalSince(started) * 1_000)
+                aiActivityStore?.completeEvent(
+                    id: activityID,
+                    status: .failed(exitCode: nil, message: error.localizedDescription),
+                    outputPreview: error.localizedDescription,
+                    durationMs: elapsedMs
+                )
+            }
+            throw error
+        }
         let finished = Date()
+
+        if let activityID {
+            let eventStatus: AIActivityEvent.Status
+            if result.timedOut {
+                eventStatus = .timedOut
+            } else if result.exitCode == 0 {
+                eventStatus = .succeeded(exitCode: 0)
+            } else {
+                eventStatus = .failed(exitCode: result.exitCode, message: nil)
+            }
+            aiActivityStore?.completeEvent(
+                id: activityID,
+                displayID: result.displayID,
+                status: eventStatus,
+                outputPreview: result.stdout,
+                durationMs: result.durationMs
+            )
+        }
 
         audit(
             tool: "jts_terminal_exec",
@@ -1747,6 +2013,8 @@ final class TerminalMCPBridgeServer: ObservableObject {
         return [
             "ok": true,
             "result": [
+                "requestId": result.requestID.uuidString.lowercased(),
+                "displayId": result.displayID,
                 "terminalId": terminalID,
                 "serverAlias": attached.info.serverAlias,
                 "connectionType": attached.info.connectionType,

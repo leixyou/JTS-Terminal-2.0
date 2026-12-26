@@ -224,6 +224,42 @@ struct SSHCredentialPromptFlowTests {
     }
     #endif
 
+    @Test("An -i profile with no saved password opens on the key, not a password sheet")
+    func identityFileProfileStartsWithoutPasswordPrompt() async throws {
+        let identityFile = try makeUsableIdentityFile()
+        let processSession = InteractiveProcessSession(
+            credentialReader: { _ in nil },
+            sshExecutable: "/path/that/must-not-run/ssh"
+        )
+
+        processSession.startSSH(session: makeProfile(identityFile: identityFile))
+        await waitUntil { !processSession.isSSHStartPending }
+
+        #expect(processSession.pendingSSHCredentialPrompt == nil)
+        #expect(!processSession.isSSHStartPending)
+        processSession.stop()
+    }
+
+    @Test("An unusable -i file keeps the prompt so the reason is visible before any handshake")
+    func unusableIdentityFilePromptsWithoutLaunching() async throws {
+        let identityFile = try makeUsableIdentityFile()
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o644],
+            ofItemAtPath: identityFile
+        )
+        let processSession = InteractiveProcessSession(
+            credentialReader: { _ in nil },
+            sshExecutable: "/path/that/must-not-run/ssh"
+        )
+
+        processSession.startSSH(session: makeProfile(identityFile: identityFile))
+        await waitUntil { processSession.pendingSSHCredentialPrompt != nil }
+
+        #expect(processSession.pendingSSHCredentialPrompt?.mode == .passwordOrKeyAgent)
+        expectNoLaunch(processSession)
+        processSession.stop()
+    }
+
     @Test("An empty saved password is treated as missing and never prepared")
     func emptySavedPasswordPromptsWithoutLaunch() async throws {
         let processSession = InteractiveProcessSession(
@@ -669,15 +705,39 @@ struct SSHCredentialPromptFlowTests {
 
     private func makeProfile(
         host: String = "example.test",
-        jumpHost: String = ""
+        jumpHost: String = "",
+        identityFile: String = ""
     ) -> RemoteSession {
         RemoteSession(
             name: "Credential prompt test",
             host: host,
             username: "deploy",
             port: 22,
+            identityFile: identityFile,
             jumpHost: jumpHost
         )
+    }
+
+    /// Writes a 0600 file whose header passes the local format probe. The
+    /// executable in these tests never runs, so the body is not a real key.
+    private func makeUsableIdentityFile() throws -> String {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jts-interactive-identity-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        let url = directory.appendingPathComponent("aws-kp.pem")
+        try """
+        -----BEGIN OPENSSH PRIVATE KEY-----
+        not-a-real-key
+        -----END OPENSSH PRIVATE KEY-----
+        """.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: url.path
+        )
+        return url.path
     }
 
     private func expectNoLaunch(_ processSession: InteractiveProcessSession) {

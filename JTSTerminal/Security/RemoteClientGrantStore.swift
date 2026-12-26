@@ -179,6 +179,10 @@ final class RemoteClientGrantStore: ObservableObject {
     }
 
     private let storageURL: URL
+
+    var watchedDirectoryURL: URL {
+        storageURL.deletingLastPathComponent()
+    }
     private let lockURL: URL
     private let controlRevocationDirectoryURL: URL
     private let controlRevocationFailureForTesting: (() -> Error?)?

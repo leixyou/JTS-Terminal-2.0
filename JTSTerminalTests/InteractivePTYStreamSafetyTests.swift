@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
 import Testing
@@ -169,26 +171,198 @@ struct InteractivePTYStreamSafetyTests {
         #expect(observed.c_oflag & tcflag_t(OPOST) == 0)
         #expect(observed.c_cc.16 == 1)
         #expect(observed.c_cc.17 == 0)
-        #expect(SSHPTYTerminalMode.requiresRawPreconfiguration(
+        #expect(SSHPTYTerminalMode.requiresDeferredSandboxRawMode(
             for: "/usr/bin/ssh",
-            arguments: ["-o", "RequestTTY=force", "--", "user@example.test"]
+            arguments: ["-o", "RequestTTY=force", "--", "user@example.test"],
+            isSandboxed: true
         ))
-        #expect(!SSHPTYTerminalMode.requiresRawPreconfiguration(
+        #expect(!SSHPTYTerminalMode.requiresDeferredSandboxRawMode(
             for: "/usr/bin/ssh",
-            arguments: ["--", "user@example.test", "hostname"]
+            arguments: ["-o", "RequestTTY=force", "--", "user@example.test"],
+            isSandboxed: false
         ))
-        #expect(!SSHPTYTerminalMode.requiresRawPreconfiguration(
+        #expect(!SSHPTYTerminalMode.requiresDeferredSandboxRawMode(
             for: "/usr/bin/ssh",
-            arguments: ["--", "user@example.test", "RequestTTY=force"]
+            arguments: ["--", "user@example.test", "hostname"],
+            isSandboxed: true
         ))
-        #expect(!SSHPTYTerminalMode.requiresRawPreconfiguration(
+        #expect(!SSHPTYTerminalMode.requiresDeferredSandboxRawMode(
             for: "/usr/bin/ssh",
-            arguments: ["--", "user@example.test", "-o", "RequestTTY=force"]
+            arguments: ["--", "user@example.test", "RequestTTY=force"],
+            isSandboxed: true
         ))
-        #expect(!SSHPTYTerminalMode.requiresRawPreconfiguration(
+        #expect(!SSHPTYTerminalMode.requiresDeferredSandboxRawMode(
+            for: "/usr/bin/ssh",
+            arguments: ["--", "user@example.test", "-o", "RequestTTY=force"],
+            isSandboxed: true
+        ))
+        #expect(!SSHPTYTerminalMode.requiresDeferredSandboxRawMode(
             for: "/tmp/ssh",
-            arguments: ["-o", "RequestTTY=force"]
+            arguments: ["-o", "RequestTTY=force", "--", "user@example.test"],
+            isSandboxed: true
         ))
+        let injected = SSHPTYDiagnosticLogMonitor.injectedSSHArguments(
+            for: ["-p", "22", "-o", "RequestTTY=force", "--", "user@example.test"],
+            logFilePath: "/tmp/test.fifo"
+        )
+        #expect(injected == [
+            "-o", "LogLevel=DEBUG2", "-E", "/tmp/test.fifo",
+            "-p", "22", "-o", "RequestTTY=force", "--", "user@example.test",
+        ])
+        #expect(SSHPTYDiagnosticLogMonitor.injectedSSHArguments(
+            for: ["-o", "RequestTTY=force", "user@example.test"],
+            logFilePath: "/tmp/test.fifo"
+        ) == ["-o", "RequestTTY=force", "user@example.test"])
+    }
+
+    @Test func sshDiagnosticLogParserTriggersRawModeAfterPTYAcceptanceAndForwardsWarnings() {
+        let stream = [
+            "debug1: OpenSSH_10.3p1, LibreSSL 3.3.6\r\n",
+            "Warning: Permanently added '192.0.2.10' (ED25519) to the list of known hosts.\r\n",
+            "debug2: channel 0: request pty-req confirm 1\r\n",
+            "debug1: Sending environment.\r\n",
+            "debug2: PTY allocation request accepted on channel 0\r\n",
+            "debug2: shell request accepted on channel 0\r\n",
+            "debug2: channel 0: window 999424 sent adjust 1048576\r\n",
+            "Connection to 192.0.2.10 closed.",
+        ].joined()
+
+        let bytes = Array(stream.utf8)
+        var parser = SSHPTYDiagnosticLogParser()
+        var forwarded: [UInt8] = []
+        var rawModeTriggers = 0
+
+        for byte in bytes {
+            let step = parser.consume([byte][...])
+            forwarded.append(contentsOf: step.forwardedOutput)
+            if step.shouldEnterRawMode {
+                rawModeTriggers += 1
+            }
+        }
+        let tail = parser.finish()
+        forwarded.append(contentsOf: tail.forwardedOutput)
+        if tail.shouldEnterRawMode {
+            rawModeTriggers += 1
+        }
+
+        let forwardedText = String(decoding: forwarded, as: UTF8.self)
+        #expect(rawModeTriggers == 1)
+        #expect(!forwardedText.contains("debug1:"))
+        #expect(!forwardedText.contains("debug2:"))
+        #expect(forwardedText.contains("Warning: Permanently added '192.0.2.10' (ED25519) to the list of known hosts.\r\n"))
+        #expect(forwardedText.contains("Connection to 192.0.2.10 closed.\r\n"))
+
+        var rejectedParser = SSHPTYDiagnosticLogParser()
+        let rejectedStep = rejectedParser.consume(Array((
+            "PTY allocation request failed on channel 0\r\n"
+            + "debug2: shell request accepted on channel 0\r\n"
+        ).utf8))
+        #expect(!rejectedStep.shouldEnterRawMode)
+        #expect(String(decoding: rejectedStep.forwardedOutput, as: UTF8.self) == "PTY allocation request failed on channel 0\r\n")
+
+        var muxParser = SSHPTYDiagnosticLogParser()
+        let muxStep = muxParser.consume(Array("debug2: master session id: 7\r\n".utf8))
+        #expect(muxStep.shouldEnterRawMode)
+        #expect(muxStep.forwardedOutput.isEmpty)
+    }
+
+    @Test func interactiveSSHStartsWithCookedPTYAndForwardsDiagnosticErrorBeforeExit() async throws {
+        let session = await MainActor.run { InteractiveProcessSession() }
+        await MainActor.run {
+            session.start(
+                executable: "/usr/bin/ssh",
+                arguments: [
+                    "-F", "/dev/null",
+                    "-o", "RequestTTY=force",
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=1",
+                    "-p", "1",
+                    "--",
+                    "tester@127.0.0.1",
+                ],
+                label: "interactive SSH diagnostic FIFO test"
+            )
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var transcript = ""
+        var stoppedNaturally = false
+        while ContinuousClock.now < deadline {
+            (transcript, stoppedNaturally) = await MainActor.run {
+                (session.transcript, !session.isRunning)
+            }
+            if stoppedNaturally
+                || transcript.contains("Failed to create PTY session") {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        transcript = await MainActor.run {
+            let finalTranscript = session.transcript
+            if session.isRunning {
+                session.stop()
+            }
+            return finalTranscript
+        }
+
+        #expect(stoppedNaturally)
+        #expect(!transcript.contains("Failed to create PTY session"))
+        #expect(!transcript.contains("debug1:"))
+        #expect(!transcript.contains("debug2:"))
+        let connectErrorRange = transcript.range(of: "ssh: connect to host 127.0.0.1 port 1:")
+        let exitRange = transcript.range(of: "[PTY session exited with status 255]")
+        #expect(connectErrorRange != nil)
+        #expect(exitRange != nil)
+        if let connectErrorRange, let exitRange {
+            #expect(connectErrorRange.lowerBound < exitRange.lowerBound)
+        }
+    }
+
+    @Test @MainActor
+    func swiftTermSurfaceIgnoresTransientCollapseAndMatchesActualNarrowColumns() {
+        #expect(TerminalGridMetrics.isDegeneratePixelSize(.zero))
+        #expect(TerminalGridMetrics.isDegeneratePixelSize(CGSize(width: 24, height: 600)))
+        #expect(TerminalGridMetrics.resolvedLiveFrameSize(
+            .zero,
+            current: CGSize(width: 1200, height: 700)
+        ) == nil)
+        #expect(TerminalGridMetrics.resolvedLiveFrameSize(
+            CGSize(width: 240, height: 300),
+            current: CGSize(width: 1200, height: 700)
+        ) == CGSize(width: 240, height: 300))
+
+        let surface = SwiftTermPersistentSurface()
+        var recordedResizes: [(Int, Int)] = []
+        surface.update(
+            sendRaw: { _ in },
+            resize: { columns, rows in
+                recordedResizes.append((columns, rows))
+            },
+            copyMenuTitle: "Copy",
+            onFocus: {}
+        )
+
+        surface.terminalView.setFrameSize(CGSize(width: 1200, height: 700))
+        let wideGrid = surface.currentTerminalGridSize
+        #expect(wideGrid.columns > 80)
+        #expect(recordedResizes.last?.0 == wideGrid.columns)
+        #expect(recordedResizes.last?.1 == wideGrid.rows)
+
+        let countBeforeCollapse = recordedResizes.count
+        surface.terminalView.setFrameSize(.zero)
+        surface.terminalView.setFrameSize(CGSize(width: 10, height: 700))
+        #expect(surface.terminalView.frame.size == CGSize(width: 1200, height: 700))
+        #expect(surface.currentTerminalGridSize.columns == wideGrid.columns)
+        #expect(surface.currentTerminalGridSize.rows == wideGrid.rows)
+        #expect(recordedResizes.count == countBeforeCollapse)
+
+        // A genuine narrow split pane must report SwiftTerm's real column count
+        // rather than inflating it to 40 columns and causing line-wrap skew.
+        surface.terminalView.setFrameSize(CGSize(width: 200, height: 300))
+        let narrowGrid = surface.currentTerminalGridSize
+        #expect(narrowGrid.columns < TerminalGridMetrics.minimumColumns)
+        #expect(recordedResizes.last?.0 == narrowGrid.columns)
+        #expect(recordedResizes.last?.1 == narrowGrid.rows)
     }
 
     @Test func openSSHRawModePreservesControlCarriageReturnAndUTF8Bytes() throws {
