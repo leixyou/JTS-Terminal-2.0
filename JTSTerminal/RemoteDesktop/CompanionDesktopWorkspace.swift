@@ -1,5 +1,7 @@
 #if ENABLE_RDP_2
 import AppKit
+import Combine
+import Foundation
 import SwiftUI
 import JTSCompanionClient
 
@@ -8,9 +10,12 @@ struct CompanionDesktopWorkspace: View {
     let toggleFullScreen: () -> Void
     @ObservedObject private var runtime = CompanionDesktopRuntime.shared
     @State private var fit = true
+    @State private var showPowerShell = false
+    @State private var didAutoConnect = false
     @State private var error: String?
     @Environment(\.appLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
     private var session: CompanionDesktopSession? { runtime.sessions[target.targetID] }
     var body: some View {
@@ -42,6 +47,16 @@ struct CompanionDesktopWorkspace: View {
                         }
                     }
                 }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showPowerShell.toggle()
+                    }
+                } label: {
+                    Label("PowerShell", systemImage: "terminal.fill")
+                }
+                .buttonStyle(ObsidianButtonStyle(tone: showPowerShell ? .humanAccent : .neutral, compact: true))
+                .accessibilityIdentifier("companion-desktop-powershell-toggle")
+
                 Button(language.localized("Connect", "连接")) {
                     Task { do { _ = try await runtime.open(target: target); error = nil } catch { self.error = runtime.safeCode(error) } }
                 }
@@ -61,7 +76,29 @@ struct CompanionDesktopWorkspace: View {
             .background(palette.topBarBackground)
             Rectangle().fill(palette.hairline).frame(height: 1)
             if let message = error ?? session?.errorCode {
-                Text(message).font(.caption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(message)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.orange)
+                    if message == "DESKTOP_RELAY_NOT_BOUND" {
+                        HStack(spacing: 10) {
+                            Text(language.localized(
+                                "PowerShell commands work immediately below. If this Windows PC was paired on an older version without a desktop session epoch, click Re-pair once in Companion Devices to activate live desktop streaming.",
+                                "下方 PowerShell 命令台已可直接执行命令。若此 Windows 设备是在旧版本配对（缺少桌面会话授权周期），请前往 Companion 设备中心点击一次「局域网重新配对」即可激活实时桌面画面。"
+                            ))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.secondaryText)
+                            Spacer(minLength: 8)
+                            Button(language.localized("Open Companion Devices", "打开 Companion 设备中心")) {
+                                openWindow(id: CompanionDevicesModel.windowID)
+                            }
+                            .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             }
             GeometryReader { geometry in
                 if let session, let image = session.image, let observed = session.latest {
@@ -71,7 +108,11 @@ struct CompanionDesktopWorkspace: View {
                     .frame(width: geometry.size.width, height: geometry.size.height)
                 } else {
                     VStack(spacing: 12) {
-                        Image(systemName: "desktopcomputer").font(.system(size: 40)).foregroundStyle(palette.humanAccent)
+                        if session != nil && session?.status != "disconnected" {
+                            ProgressView().controlSize(.regular)
+                        } else {
+                            Image(systemName: "desktopcomputer").font(.system(size: 40)).foregroundStyle(palette.humanAccent)
+                        }
                         Text(status).font(.system(size: 16, weight: .semibold)).foregroundStyle(palette.primaryText)
                         Text(language.localized("Companion desktop uses pinned mTLS over LAN Direct or an encrypted relay. Windows RDP is not required.",
                             "Companion 桌面通过局域网直连或加密中转的双向固定 mTLS 连接，无需开启 Windows RDP。"))
@@ -81,8 +122,28 @@ struct CompanionDesktopWorkspace: View {
                     }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            if showPowerShell {
+                Rectangle().fill(palette.hairline).frame(height: 1)
+                CompanionPowerShellConsoleView(target: target, compact: true)
+            }
         }
         .background(palette.windowBackground)
+        .task(id: target.targetID) {
+            guard !didAutoConnect else { return }
+            didAutoConnect = true
+            if runtime.sessions[target.targetID] == nil {
+                do {
+                    _ = try await runtime.open(target: target)
+                    error = nil
+                } catch {
+                    let code = runtime.safeCode(error)
+                    self.error = code
+                    if code == "DESKTOP_RELAY_NOT_BOUND" {
+                        self.showPowerShell = true
+                    }
+                }
+            }
+        }
     }
     private var status: String {
         let code = session?.status ?? "disconnected"

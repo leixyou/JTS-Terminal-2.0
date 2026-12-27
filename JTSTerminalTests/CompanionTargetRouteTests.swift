@@ -186,6 +186,61 @@ import Testing
             try await routes.binding(targetID: target, targetBinding: binding)
         }
     }
+
+    @Test func storedDeviceGrantBundleSurvivesReloadAndPopulatesWorkspaceRebind() async throws {
+        let persistence = RouteTestPersistence()
+        let store = CompanionTargetRouteStore(persistence: persistence)
+        let deviceID = UUID(), pairingID = UUID(), grantID = UUID(), fileGrantID = UUID(), rdpGrantID = UUID()
+        let bundle = CompanionDeviceGrantBundle(
+            deviceID: deviceID,
+            pairingID: pairingID,
+            grantID: grantID,
+            fileGrantID: fileGrantID,
+            rdpGrantID: rdpGrantID
+        )
+        try await store.saveDeviceGrantBundle(bundle)
+
+        let reopened = CompanionTargetRouteStore(persistence: persistence)
+        #expect(try await reopened.deviceGrantBundle(deviceID: deviceID) == bundle)
+
+        let firstTarget = UUID(), firstFingerprint = String(repeating: "1", count: 64)
+        let firstRoute = try await reopened.bindSavedDeviceToTarget(
+            targetID: firstTarget,
+            targetBinding: firstFingerprint,
+            deviceID: deviceID,
+            desktopRoute: .companion,
+            allowOwnerUpdate: true
+        )
+        #expect(firstRoute.grantID == grantID)
+        #expect(firstRoute.fileGrantID == fileGrantID)
+        #expect(firstRoute.rdpGrantID == rdpGrantID)
+        #expect(firstRoute.pairingID == pairingID)
+        #expect(firstRoute.effectiveDesktopRoute == .companion)
+
+        // Standard untrusted MCP bind still rejects moving the device to a second targetID:
+        let secondTarget = UUID(), secondFingerprint = String(repeating: "2", count: 64)
+        await #expect(throws: CompanionTargetRouteError.deviceAssigned) {
+            try await reopened.bind(
+                targetID: secondTarget,
+                targetBinding: secondFingerprint,
+                deviceID: deviceID,
+                grantID: grantID
+            )
+        }
+
+        // Explicit Human GUI workspace rebind cleanly moves the paired device after a deleted/recreated profile:
+        let rebound = try await reopened.bindSavedDeviceToTarget(
+            targetID: secondTarget,
+            targetBinding: secondFingerprint,
+            deviceID: deviceID,
+            desktopRoute: .companion,
+            allowOwnerUpdate: true
+        )
+        #expect(rebound.targetID == secondTarget)
+        #expect(rebound.grantID == grantID)
+        #expect(rebound.pairingID == pairingID)
+        #expect(try await reopened.binding(targetID: firstTarget, targetBinding: firstFingerprint) == nil)
+    }
 }
 
 private actor RouteTestPersistence: CompanionDevicePersistence {

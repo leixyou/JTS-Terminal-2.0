@@ -40,11 +40,19 @@ nonisolated struct DirectLanFailureDiagnostic: Equatable, Sendable {
     let suggestLocalNetworkSettings: Bool
 }
 
+nonisolated protocol CompanionDirectEnrollmentClient: Sendable {
+    func enrollDirect(_ request: CompanionIPCDirectEnroll) async throws -> CompanionIPCDirectEnrollReply
+}
+
+extension CompanionTransportClient: CompanionDirectEnrollmentClient {}
+
 /// Manages direct LAN pairing against Windows Companion (both Zero-Paste mDNS discovery and manual `jtswin://pair/...`)
 /// via the sandboxed XPC transport helper. Exposes the deterministic 6-digit SAS verification code (`jts-direct-sas-v1`)
 /// immediately while polling for local Windows desktop approval.
 @Observable @MainActor
 final class CompanionDirectEnrollmentModel {
+    typealias BoundTargetResolver = @MainActor (UUID, DirectPairingInvitation, CompanionDeviceGrantBundle) async throws -> (targetID: UUID, targetBinding: String)?
+
     static let shared = CompanionDirectEnrollmentModel()
 
     enum Phase: Equatable {
@@ -63,13 +71,22 @@ final class CompanionDirectEnrollmentModel {
     private(set) var sasCode: String?
     private(set) var isDiscoveryInitiated = false
     private(set) var statusDetail: String?
+    private(set) var lastBoundGrantBundle: CompanionDeviceGrantBundle?
+    private(set) var lastBoundTargetID: UUID?
     private var pollingTask: Task<Void, Never>?
     private let devices: CompanionDevicesModel
     private let bindings: CompanionTargetRouteStore
+    private let makeEnrollmentClient: @Sendable () -> any CompanionDirectEnrollmentClient
+    private let pollInterval: Duration
 
-    init(devices: CompanionDevicesModel = .shared, bindings: CompanionTargetRouteStore = .shared) {
+    init(devices: CompanionDevicesModel = .shared,
+         bindings: CompanionTargetRouteStore = .shared,
+         pollInterval: Duration = .seconds(2),
+         makeEnrollmentClient: @escaping @Sendable () -> any CompanionDirectEnrollmentClient = { CompanionTransportClient() }) {
         self.devices = devices
         self.bindings = bindings
+        self.pollInterval = pollInterval
+        self.makeEnrollmentClient = makeEnrollmentClient
     }
 
     var isBusy: Bool {
@@ -85,6 +102,8 @@ final class CompanionDirectEnrollmentModel {
         activeInvitation = nil
         sasCode = nil
         isDiscoveryInitiated = false
+        lastBoundGrantBundle = nil
+        lastBoundTargetID = nil
         phase = .idle
         statusDetail = nil
     }
@@ -103,6 +122,7 @@ final class CompanionDirectEnrollmentModel {
     func startDiscoveryPairing(target: DiscoveredWindowsCompanion,
                                targetID: UUID? = nil,
                                targetBinding: String? = nil,
+                               resolveTargetOnBound: BoundTargetResolver? = nil,
                                authorize: @escaping CompanionDevicesModel.MCPAuthorityCheck = {}) {
         do {
             let invitation = try DirectPairingInvitation.forDiscovery(target: target)
@@ -111,6 +131,7 @@ final class CompanionDirectEnrollmentModel {
                 isDiscovery: true,
                 targetID: targetID,
                 targetBinding: targetBinding,
+                resolveTargetOnBound: resolveTargetOnBound,
                 authorize: authorize
             )
         } catch {
@@ -125,11 +146,14 @@ final class CompanionDirectEnrollmentModel {
                       isDiscovery: Bool = false,
                       targetID: UUID? = nil,
                       targetBinding: String? = nil,
+                      resolveTargetOnBound: BoundTargetResolver? = nil,
                       authorize: @escaping CompanionDevicesModel.MCPAuthorityCheck = {}) {
         pollingTask?.cancel()
         activeInvitation = invitation
         sasCode = nil
         isDiscoveryInitiated = isDiscovery
+        lastBoundGrantBundle = nil
+        lastBoundTargetID = nil
         phase = .requesting
         statusDetail = nil
 
@@ -152,14 +176,14 @@ final class CompanionDirectEnrollmentModel {
 
                 while !Task.isCancelled {
                     try authorize()
-                    let client = CompanionTransportClient()
+                    let client = makeEnrollmentClient()
                     let reply = try await client.enrollDirect(request)
                     try Task.checkCancellation()
                     switch reply.status {
                     case "pending":
                         self.sasCode = computedSAS
                         self.phase = .awaitingApproval
-                        try await Task.sleep(for: .seconds(2))
+                        try await Task.sleep(for: pollInterval)
                     case "rejected":
                         self.phase = .rejected
                         return
@@ -177,18 +201,41 @@ final class CompanionDirectEnrollmentModel {
                             peerDeviceID: invitation.companionDeviceId,
                             compatibility: invitation.allowWindows10TLS12
                         )
+                        // Always persist the Windows-approved grant epoch per deviceID immediately
+                        // upon `bound`, regardless of whether a sidebar target was pre-selected.
+                        let grantBundle = CompanionDeviceGrantBundle(
+                            deviceID: deviceID,
+                            pairingID: pairingID,
+                            grantID: grantID,
+                            fileGrantID: fileGrantID,
+                            rdpGrantID: rdpGrantID
+                        )
+                        try await bindings.saveDeviceGrantBundle(grantBundle)
+                        self.lastBoundGrantBundle = grantBundle
+
+                        let resolvedTarget: (targetID: UUID, targetBinding: String)?
                         if let targetID, let targetBinding {
-                            try await bindings.requireAssignment(targetID: targetID, targetBinding: targetBinding, deviceID: deviceID)
+                            resolvedTarget = (targetID, targetBinding)
+                        } else if let resolveTargetOnBound {
+                            resolvedTarget = try await resolveTargetOnBound(deviceID, invitation, grantBundle)
+                        } else {
+                            resolvedTarget = nil
                         }
+
+                        if let resolvedTarget {
+                            _ = try await bindings.bindSavedDeviceToTarget(
+                                targetID: resolvedTarget.targetID,
+                                targetBinding: resolvedTarget.targetBinding,
+                                deviceID: deviceID,
+                                bundle: grantBundle,
+                                desktopRoute: .companion,
+                                allowOwnerUpdate: true
+                            )
+                            self.lastBoundTargetID = resolvedTarget.targetID
+                        }
+
                         _ = try await devices.mcpConnect(deviceID: deviceID, grantID: grantID, authorize: authorize)
                         try authorize()
-                        if let targetID, let targetBinding {
-                            try await bindings.bind(
-                                targetID: targetID, targetBinding: targetBinding, deviceID: deviceID,
-                                grantID: grantID, fileGrantID: fileGrantID, rdpGrantID: rdpGrantID,
-                                pairingID: pairingID, desktopRoute: .companion
-                            )
-                        }
                         self.phase = .complete(deviceID: deviceID)
                         return
                     default:

@@ -1,5 +1,6 @@
 #if ENABLE_RDP_2
 import AppKit
+import Foundation
 import SwiftUI
 import JTSCompanionIPC
 
@@ -64,14 +65,21 @@ struct CompanionJobsView: View {
                         let detached = allowDisconnected
                         let target = route.deviceID
                         Task {
+                            await model.connectAndVerifySavedGrant(deviceID: target)
                             if let id = await model.submitJob(script: submittedScript, directory: submittedDirectory,
                                 timeoutSeconds: seconds, allowDisconnected: detached, deviceID: target) {
-                                selectedJob = id; script = ""
+                                selectedJob = id
+                                script = ""
+                                await model.followSubmittedJob(
+                                    id,
+                                    deviceID: target,
+                                    pollLimitSeconds: min(max(15, seconds + 5), 900)
+                                )
                             }
                         }
                     }
                     .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
-                    .disabled(!model.canSubmitJob || script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(route.busy || model.busy || script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("companion-job-submit")
                 }
 
@@ -138,15 +146,33 @@ struct CompanionJobsView: View {
 
             if let error = job.errorCode { Text(error).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.rose) }
             if let code = job.receipt?.resultCode { Text(code).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.secondaryText).textSelection(.enabled) }
-            if route.verifiedGrant != job.metadata.grantID {
-                Text(t("Verify this task's grant before querying or cancelling it.", "查询或取消前，需先验证此任务对应的授权。"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.amber)
+            if !route.hasRoute || route.verifiedGrant != job.metadata.grantID {
+                HStack(spacing: 8) {
+                    Text(t("Control channel disconnected or grant unverified.",
+                           "控制通道已断开或待重新核验授权，可一键重连刷新任务状态。"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.amber)
+                    Spacer()
+                    Button(t("Reconnect & Refresh", "重连并刷新")) {
+                        Task { await model.reconnectAndRefreshJob(job.id, deviceID: route.deviceID) }
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+                    .disabled(route.busy || model.busy)
+                }
             }
             HStack(spacing: 6) {
-                Button(t("Refresh", "查询状态")) { Task { await model.refreshJob(job.id, deviceID: route.deviceID) } }
+                Button(t("Refresh", "查询状态")) {
+                    Task {
+                        if can(job, "job.get") {
+                            await model.refreshJob(job.id, deviceID: route.deviceID)
+                            await model.drainJobOutput(job.id, deviceID: route.deviceID)
+                        } else {
+                            await model.reconnectAndRefreshJob(job.id, deviceID: route.deviceID)
+                        }
+                    }
+                }
                     .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
-                    .disabled(!can(job, "job.get"))
+                    .disabled(route.busy || model.busy)
                 Button(t("Cancel", "请求取消")) { Task { await model.cancelJob(job.id, deviceID: route.deviceID) } }
                     .buttonStyle(ObsidianButtonStyle(tone: .danger, compact: true))
                     .disabled(!can(job, "job.cancel") || job.isTerminal)

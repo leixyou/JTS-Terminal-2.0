@@ -42,7 +42,7 @@ final class RelayStationsModel {
     private func loadState() async throws {
         let snapshot = try await deviceModel.mcpSnapshot()
         devices = snapshot?.devices ?? []
-        try await registry.importOrigins(devices.filter { $0.revokedAt == nil }.map(\.relayURL))
+        try await registry.importOrigins(devices.filter { $0.revokedAt == nil && $0.hasRelay }.map(\.relayURL))
         try await loadCatalog()
         loaded = true
     }

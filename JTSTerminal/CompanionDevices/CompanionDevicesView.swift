@@ -1,5 +1,7 @@
 #if ENABLE_RDP_2
 import AppKit
+import Combine
+import Foundation
 import SwiftData
 import SwiftUI
 import JTSCompanionDevices
@@ -8,10 +10,11 @@ import JTSCompanionIPC
 /// Window root that bridges live SwiftData Mac Companion profiles into the
 /// testable, container-independent `CompanionDevicesView`.
 struct CompanionDevicesWindow: View {
+    @Environment(\.modelContext) private var modelContext
     @Query private var sessions: [RemoteSession]
 
     var body: some View {
-        CompanionDevicesView(model: .shared, sessions: sessions)
+        CompanionDevicesView(model: .shared, sessions: sessions, modelContext: modelContext)
     }
 }
 
@@ -26,6 +29,7 @@ struct CompanionDevicesView: View {
 
     @State var model: CompanionDevicesModel = .shared
     var sessions: [RemoteSession] = []
+    var modelContext: ModelContext? = nil
     @State private var revocations: CompanionRevocationModel = .shared
     @State private var enrollment: CompanionEnrollmentModel = .shared
     @Environment(\.colorScheme) private var colorScheme
@@ -41,10 +45,12 @@ struct CompanionDevicesView: View {
     @State private var directHostDraft = ""
     @State private var directPortDraft = String(CompanionIPCOpen.defaultDirectPort)
     @State private var directSaveMessage: String?
+    @State private var boundTargetIDsByDevice: [UUID: Set<UUID>] = [:]
 
-    init(model: CompanionDevicesModel = .shared, sessions: [RemoteSession] = []) {
+    init(model: CompanionDevicesModel = .shared, sessions: [RemoteSession] = [], modelContext: ModelContext? = nil) {
         _model = State(initialValue: model)
         self.sessions = sessions
+        self.modelContext = modelContext
         if let initialWindowsID = model.selectedID ?? model.snapshot?.devices.first?.id {
             _selection = State(initialValue: .windows(initialWindowsID))
         } else if let initialMac = sessions.first(where: { $0.connectionType == .macDesktop }) {
@@ -176,12 +182,14 @@ struct CompanionDevicesView: View {
             revocations.start()
             try? await enrollment.refresh()
             syncInitialSelection()
+            await syncSavedGrantAndRoutes()
         }
         .onChange(of: model.selectedID) { _, newID in
             if let newID { selection = .windows(newID) }
             grantID = ""
             editingDirect = false
             directSaveMessage = nil
+            Task { await syncSavedGrantAndRoutes() }
         }
         .onChange(of: selection) { _, newSelection in
             if case .windows(let id) = newSelection {
@@ -190,6 +198,13 @@ struct CompanionDevicesView: View {
             grantID = ""
             editingDirect = false
             directSaveMessage = nil
+            Task { await syncSavedGrantAndRoutes() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jtsCompanionDeviceTrustChanged)) { _ in
+            Task { await syncSavedGrantAndRoutes() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jtsCompanionTargetRouteChanged)) { _ in
+            Task { await syncSavedGrantAndRoutes() }
         }
         .sheet(isPresented: $showingUnifiedPair) {
             CompanionUnifiedPairSheet(model: model, language: language, initialMode: pairInitialMode)
@@ -442,20 +457,33 @@ struct CompanionDevicesView: View {
                     Spacer(minLength: 8)
 
                     if device.revokedAt == nil {
-                        if let linkedSession = linkedWindowsSession(for: device) {
-                            Button(t("Open Desktop", "打开桌面")) {
-                                RDPDesktopWindowCoordinator.shared.open(linkedSession)
+                        if linkedWindowsSession(for: device) != nil || modelContext != nil {
+                            Button {
+                                openWindowsWorkspace(for: device)
+                            } label: {
+                                Label(t("Open Windows Workspace", "打开无 RDP 桌面与命令"),
+                                      systemImage: "macwindow.and.cursorarrow")
                             }
                             .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                            .accessibilityIdentifier("companion-open-windows-workspace")
                         }
 
                         if isConnected {
+                            if route?.verifiedGrant == nil && !grantID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button(t("Verify Grant", "核验授权")) {
+                                    Task { await model.connectAndVerifySavedGrant(deviceID: device.id) }
+                                }
+                                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                                .disabled(model.busy)
+                            }
                             Button(t("Disconnect", "断开")) { model.disconnect() }
                                 .buttonStyle(ObsidianButtonStyle(tone: .neutral))
                         } else {
-                            Button(t("Connect Control", "连接控制")) { Task { await model.connect(deviceID: device.id) } }
-                                .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
-                                .disabled(!model.canConnect || model.hasRoute)
+                            Button(t("Connect Control", "连接控制")) {
+                                Task { await model.connectAndVerifySavedGrant(deviceID: device.id) }
+                            }
+                            .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                            .disabled(!model.canConnect || model.hasRoute)
                         }
 
                         Button(t("Revoke", "撤销")) { revoking = true }
@@ -611,7 +639,15 @@ struct CompanionDevicesView: View {
                                     isDisabled: model.busy
                                 )
                                 Button(t("Verify Grant", "验证授权")) {
-                                    Task { await model.checkGrant(grantID, deviceID: device.id) }
+                                    Task {
+                                        await model.checkGrant(grantID, deviceID: device.id)
+                                        if let verified = model.routes[device.id]?.verifiedGrant {
+                                            try? await CompanionTargetRouteStore.shared.saveVerifiedControlGrant(
+                                                deviceID: device.id,
+                                                grantID: verified
+                                            )
+                                        }
+                                    }
                                 }
                                 .buttonStyle(ObsidianButtonStyle(tone: .neutral))
                                 .disabled(!model.hasRoute || model.busy || UUID(uuidString: grantID) == nil)
@@ -749,10 +785,76 @@ struct CompanionDevicesView: View {
     }
 
     private func linkedWindowsSession(for device: CompanionSavedDevice) -> RemoteSession? {
-        sessions.first { session in
+        if let boundIDs = boundTargetIDsByDevice[device.id],
+           let boundSession = sessions.first(where: { $0.connectionType == .rdp && boundIDs.contains($0.targetID) }) {
+            return boundSession
+        }
+        return sessions.first { session in
             session.connectionType == .rdp &&
             (device.directHost?.caseInsensitiveCompare(session.host) == .orderedSame ||
              session.name.caseInsensitiveCompare(device.name) == .orderedSame)
+        }
+    }
+
+    private func openWindowsWorkspace(for device: CompanionSavedDevice) {
+        let typedGrant: UUID? = (selectedWindowsDevice?.id == device.id)
+            ? UUID(uuidString: grantID.trimmingCharacters(in: .whitespacesAndNewlines))
+            : nil
+        Task { @MainActor in
+            let fallbackGrant = await model.recoverableControlGrantID(
+                deviceID: device.id,
+                explicitGrantID: typedGrant
+            )
+            if let modelContext {
+                do {
+                    _ = try await CompanionWorkspaceLauncher.openCompanionWorkspace(
+                        for: device,
+                        fallbackGrantID: fallbackGrant,
+                        in: modelContext,
+                        sessions: sessions,
+                        devices: model,
+                        openDesktopWindow: true,
+                        connectDesktopImmediately: true
+                    )
+                } catch {
+                    pairInitialMode = (device.hasDirect || !device.hasRelay) ? .lanInvitation : .relayCode
+                    showingUnifiedPair = true
+                }
+            } else if let linked = linkedWindowsSession(for: device) {
+                if let fallbackGrant {
+                    _ = try? await CompanionTargetRouteStore.shared.bindSavedDeviceToTarget(
+                        targetID: linked.targetID,
+                        targetBinding: linked.mcpGrantTargetBinding,
+                        deviceID: device.id,
+                        fallbackGrantID: fallbackGrant,
+                        desktopRoute: .companion,
+                        allowOwnerUpdate: true
+                    )
+                }
+                CompanionDesktopRuntime.shared.cacheRoutePreference(.companion, for: linked.targetID)
+                RDPDesktopWindowCoordinator.shared.open(linked, activate: true)
+                _ = try? await CompanionDesktopRuntime.shared.open(target: linked)
+            } else {
+                pairInitialMode = (device.hasDirect || !device.hasRelay) ? .lanInvitation : .relayCode
+                showingUnifiedPair = true
+            }
+        }
+    }
+
+    private func syncSavedGrantAndRoutes() async {
+        var mapping: [UUID: Set<UUID>] = [:]
+        for device in model.snapshot?.devices ?? [] {
+            let routes = (try? await CompanionTargetRouteStore.shared.routesForDevice(deviceID: device.id)) ?? []
+            if !routes.isEmpty {
+                mapping[device.id] = Set(routes.map(\.targetID))
+            }
+        }
+        boundTargetIDsByDevice = mapping
+
+        guard let device = selectedWindowsDevice else { return }
+        if grantID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let savedGrant = await model.recoverableControlGrantID(deviceID: device.id) {
+            grantID = savedGrant.uuidString.lowercased()
         }
     }
 

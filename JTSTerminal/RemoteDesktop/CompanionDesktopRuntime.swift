@@ -73,6 +73,9 @@ final class CompanionDesktopRuntime: ObservableObject {
             })
         }
     }
+    func cacheRoutePreference(_ preference: CompanionDesktopRoutePreference, for targetID: UUID) {
+        routes[targetID] = preference
+    }
     func route(for target: RemoteSession) async throws -> CompanionTargetRouteBinding? {
         let binding = try await bindings.binding(targetID: target.targetID, targetBinding: target.mcpGrantTargetBinding)
         routes[target.targetID] = binding?.effectiveDesktopRoute ?? .rdp

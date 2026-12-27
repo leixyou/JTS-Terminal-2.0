@@ -1,6 +1,15 @@
 #if ENABLE_RDP_2
 import Foundation
+import JTSCompanionDevices
 import JTSCompanionIPC
+
+nonisolated struct CompanionInteractiveCommandOutput: Equatable, Sendable {
+    let jobID: UUID
+    let state: CompanionJobState
+    let resultCode: String?
+    let output: String
+    let completed: Bool
+}
 
 extension CompanionDevicesModel {
     var canSubmitJob: Bool {
@@ -105,6 +114,144 @@ extension CompanionDevicesModel {
             case .invalidReply: failed(error, route: route, token: token)
             }
         } else { failed(error, route: route, token: token) }
+    }
+
+    /// Reconnects and re-verifies a job's control grant if the control stream dropped, then refreshes
+    /// its receipt and drains any unread output bytes. Never re-submits `job.submit`.
+    func reconnectAndRefreshJob(_ id: UUID,
+                                deviceID: UUID? = nil,
+                                routeStore: CompanionTargetRouteStore = .shared) async {
+        guard let target = deviceID ?? selectedID,
+              let route = routes[target],
+              let job = route.jobs.first(where: { $0.id == id }),
+              snapshot?.devices.first(where: { $0.id == target })?.revokedAt == nil else {
+            return
+        }
+        if !route.hasRoute || route.verifiedGrant != job.metadata.grantID {
+            await connectAndVerifySavedGrant(
+                deviceID: target,
+                explicitGrantID: job.metadata.grantID,
+                routeStore: routeStore
+            )
+        }
+        guard route.hasRoute, route.verifiedGrant == job.metadata.grantID else { return }
+        await refreshJob(id, deviceID: target)
+        await drainJobOutput(id, deviceID: target)
+    }
+
+    func drainJobOutput(_ id: UUID, deviceID: UUID? = nil) async {
+        guard let target = deviceID ?? selectedID,
+              let route = routes[target],
+              let job = route.jobs.first(where: { $0.id == id }) else {
+            return
+        }
+        while route.hasRoute,
+              route.verifiedGrant == job.metadata.grantID,
+              job.receipt?.dataExpired != true,
+              job.output.count < (job.receipt?.outputBytes ?? 0),
+              job.output.count < 1_048_576 {
+            let before = job.output.count
+            await readJobOutput(id, deviceID: target)
+            if job.output.count <= before { break }
+        }
+    }
+
+    /// Automatically tracks a newly submitted job until terminal completion and streams its UTF-8 output.
+    /// If the control TCP stream transiently closes during execution, reconnects once for read-only `job.get`
+    /// without ever replaying `job.submit`.
+    func followSubmittedJob(_ id: UUID,
+                            deviceID: UUID,
+                            routeStore: CompanionTargetRouteStore = .shared,
+                            pollLimitSeconds: Int = 300) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(max(5, pollLimitSeconds)))
+        var didAttemptReconnect = false
+
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            guard let route = routes[deviceID],
+                  let job = route.jobs.first(where: { $0.id == id }),
+                  snapshot?.devices.first(where: { $0.id == deviceID })?.revokedAt == nil else {
+                return
+            }
+
+            if !route.hasRoute || route.verifiedGrant != job.metadata.grantID {
+                guard !didAttemptReconnect else { break }
+                didAttemptReconnect = true
+                try? await Task.sleep(for: .milliseconds(350))
+                if Task.isCancelled { return }
+                await connectAndVerifySavedGrant(
+                    deviceID: deviceID,
+                    explicitGrantID: job.metadata.grantID,
+                    routeStore: routeStore
+                )
+                guard route.hasRoute, route.verifiedGrant == job.metadata.grantID else { break }
+            }
+
+            if !job.isTerminal {
+                try? await Task.sleep(for: .milliseconds(200))
+                if Task.isCancelled { return }
+                await refreshJob(id, deviceID: deviceID)
+            }
+
+            await drainJobOutput(id, deviceID: deviceID)
+
+            if job.isTerminal {
+                return
+            }
+        }
+    }
+
+    /// Runs a PowerShell command end-to-end over the `control` lane (`powershell.v1`), auto-connecting
+    /// and auto-verifying the saved grant first, then awaiting completion and draining output.
+    func executeInteractivePowerShell(script: String,
+                                      directory: String = ".",
+                                      timeoutSeconds: Int = 120,
+                                      allowDisconnected: Bool = false,
+                                      deviceID: UUID,
+                                      routeStore: CompanionTargetRouteStore = .shared) async throws -> CompanionInteractiveCommandOutput {
+        await connectAndVerifySavedGrant(deviceID: deviceID, routeStore: routeStore)
+        guard let route = routes[deviceID], route.hasRoute else {
+            throw deviceFailure(routes[deviceID]?.errorCode ?? "DEVICE_CONNECTION_FAILED",
+                                "Could not connect to Windows Companion over LAN Direct or Relay.")
+        }
+        guard route.verifiedGrant != nil, route.capabilities.contains("job.submit") else {
+            throw deviceFailure(route.errorCode ?? "DEVICE_GRANT_NOT_VERIFIED",
+                                "Windows Companion did not verify the saved control grant.")
+        }
+        guard let jobID = await submitJob(
+            script: script,
+            directory: directory,
+            timeoutSeconds: timeoutSeconds,
+            allowDisconnected: allowDisconnected,
+            deviceID: deviceID
+        ) else {
+            throw deviceFailure(route.errorCode ?? "JOB_SUBMISSION_NOT_CONFIRMED",
+                                "PowerShell job could not be submitted.")
+        }
+        guard let job = route.jobs.first(where: { $0.id == jobID }), job.receipt != nil else {
+            throw deviceFailure(jobFailureCode(for: jobID, in: route),
+                                "PowerShell job submission was not confirmed by Windows.")
+        }
+        await followSubmittedJob(
+            jobID,
+            deviceID: deviceID,
+            routeStore: routeStore,
+            pollLimitSeconds: min(max(10, timeoutSeconds + 5), 900)
+        )
+        await drainJobOutput(jobID, deviceID: deviceID)
+        let state = job.receipt?.state ?? .running
+        return CompanionInteractiveCommandOutput(
+            jobID: jobID,
+            state: state,
+            resultCode: job.receipt?.resultCode,
+            output: String(decoding: job.output, as: UTF8.self),
+            completed: job.isTerminal
+        )
+    }
+
+    private func jobFailureCode(for jobID: UUID, in route: CompanionDeviceRoute) -> String {
+        route.jobs.first(where: { $0.id == jobID })?.errorCode
+            ?? route.errorCode
+            ?? "JOB_SUBMISSION_NOT_CONFIRMED"
     }
 }
 #endif

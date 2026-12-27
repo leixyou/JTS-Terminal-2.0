@@ -150,5 +150,63 @@ extension CompanionDevicesModel {
             )
         }
     }
+
+    /// Resolves the best known control `grantID` for `deviceID` across live route state,
+    /// durable `CompanionTargetRouteStore` (grant bundles, target routes, verified control grants),
+    /// and durable `CompanionJobJournal` entries (`route.jobs`) so devices paired before `deviceGrants`
+    /// existed recover automatically across app restarts.
+    func recoverableControlGrantID(deviceID: UUID,
+                                   explicitGrantID: UUID? = nil,
+                                   routeStore: CompanionTargetRouteStore = .shared) async -> UUID? {
+        let zero = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        if let explicitGrantID, explicitGrantID != zero {
+            return explicitGrantID
+        }
+        if !loaded {
+            await refresh()
+        }
+        if let current = routes[deviceID]?.verifiedGrant, current != zero {
+            return current
+        }
+        if let stored = try? await routeStore.preferredControlGrantID(deviceID: deviceID), stored != zero {
+            return stored
+        }
+        if let jobGrant = routes[deviceID]?.jobs
+            .max(by: { $0.metadata.createdAt < $1.metadata.createdAt })?
+            .metadata.grantID,
+           jobGrant != zero {
+            return jobGrant
+        }
+        return nil
+    }
+
+    /// Connects the pinned control transport (if not already connected) and automatically verifies
+    /// the saved Windows control grant so interactive PowerShell tasks and desktop authorization work in 1 click.
+    func connectAndVerifySavedGrant(deviceID: UUID? = nil,
+                                    explicitGrantID: UUID? = nil,
+                                    routeStore: CompanionTargetRouteStore = .shared,
+                                    authorize: (() throws -> Void)? = nil) async {
+        if !loaded {
+            await refresh()
+        }
+        guard let id = deviceID ?? selectedID else { return }
+        if routes[id]?.hasRoute != true {
+            await connect(deviceID: id, authorize: authorize)
+        }
+        guard let route = routes[id], route.hasRoute else { return }
+        let savedGrant = await recoverableControlGrantID(
+            deviceID: id,
+            explicitGrantID: explicitGrantID,
+            routeStore: routeStore
+        )
+        if let savedGrant {
+            if route.verifiedGrant != savedGrant {
+                await checkGrant(savedGrant.uuidString, deviceID: id, authorize: authorize)
+            }
+            if route.verifiedGrant == savedGrant {
+                try? await routeStore.saveVerifiedControlGrant(deviceID: id, grantID: savedGrant)
+            }
+        }
+    }
 }
 #endif

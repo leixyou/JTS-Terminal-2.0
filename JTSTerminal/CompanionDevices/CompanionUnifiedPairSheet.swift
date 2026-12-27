@@ -1,5 +1,6 @@
 #if ENABLE_RDP_2
 import AppKit
+import Foundation
 import JTSCompanionDevices
 import JTSCompanionIPC
 import JTSRelayEnrollment
@@ -270,30 +271,55 @@ struct CompanionUnifiedPairSheet: View {
                 }
             }
 
-        case .complete:
+        case .complete(let deviceID):
             ObsidianCard(padding: 16) {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(palette.emerald)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("Paired & Connected to \(activeInvite?.name ?? "Windows Companion")",
-                               "已成功配对并连接 \(activeInvite?.name ?? "Windows Companion")"))
-                            .font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(palette.emerald)
-                        if let activeInvite {
-                            Text("\(activeInvite.host):\(activeInvite.port)")
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(palette.secondaryText)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(t("Paired & Connected to \(activeInvite?.name ?? "Windows Companion")",
+                                   "已成功配对并连接 \(activeInvite?.name ?? "Windows Companion")"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(palette.emerald)
+                            HStack(spacing: 6) {
+                                if let activeInvite {
+                                    Text("\(activeInvite.host):\(activeInvite.port)")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(palette.secondaryText)
+                                    Text("·")
+                                        .foregroundStyle(palette.mutedText)
+                                }
+                                Text(t("Non-RDP Desktop & PowerShell ready", "无 RDP 远程桌面与 PowerShell 命令已就绪"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.secondaryText)
+                            }
                         }
+                        Spacer()
                     }
-                    Spacer()
-                    Button(t("Done", "完成")) {
-                        discoveryBrowser.stop()
-                        directEnrollment.reset()
-                        dismiss()
+
+                    HStack(spacing: 10) {
+                        Button {
+                            openPairedWindowsWorkspace(deviceID: deviceID)
+                        } label: {
+                            Label(
+                                t("Open Windows Desktop & Commands", "立即打开 Windows 远程桌面与命令"),
+                                systemImage: "macwindow.and.cursorarrow"
+                            )
+                        }
+                        .buttonStyle(ObsidianButtonStyle(tone: .humanAccent))
+                        .accessibilityIdentifier("direct-pairing-open-workspace-button")
+
+                        Spacer()
+
+                        Button(t("Done", "完成")) {
+                            discoveryBrowser.stop()
+                            directEnrollment.reset()
+                            dismiss()
+                        }
+                        .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                     }
-                    .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
                 }
             }
 
@@ -744,56 +770,123 @@ struct CompanionUnifiedPairSheet: View {
 
     // MARK: - Pairing Actions
 
-    private func resolveOrCreateWindowsTarget(name: String, host: String) -> RemoteSession {
-        if let selectedWindowsTargetID,
-           let existing = windowsTargets.first(where: { $0.targetID == selectedWindowsTargetID }) {
-            if existing.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                existing.host = host
-                try? modelContext.save()
-            }
-            return existing
+    private func selectedExistingWindowsTarget(fallbackHost: String) -> RemoteSession? {
+        guard let selectedWindowsTargetID,
+              let existing = windowsTargets.first(where: { $0.targetID == selectedWindowsTargetID }) else {
+            return nil
         }
-        if let matched = windowsTargets.first(where: {
-            $0.host.caseInsensitiveCompare(host) == .orderedSame
-                || $0.name.caseInsensitiveCompare(name) == .orderedSame
-        }) {
-            return matched
+        if existing.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            existing.host = fallbackHost
+            try? modelContext.save()
         }
-        let created = RemoteSession(name: name, host: host, username: "Administrator", port: 3389, connectionType: .rdp)
-        modelContext.insert(created)
-        try? modelContext.save()
-        return created
+        return existing
     }
 
     private func pairDiscoveredWindows(_ discovered: DiscoveredWindowsCompanion) {
-        let target = resolveOrCreateWindowsTarget(name: discovered.name, host: discovered.host)
-        let expectedBinding = target.mcpGrantTargetBinding
-        directEnrollment.startDiscoveryPairing(
-            target: discovered,
-            targetID: target.targetID,
-            targetBinding: expectedBinding,
-            authorize: {
-                guard target.connectionType == .rdp, target.mcpGrantTargetBinding == expectedBinding else {
-                    throw CompanionTargetRouteError.changed
+        if let explicitTarget = selectedExistingWindowsTarget(fallbackHost: discovered.host) {
+            let expectedBinding = explicitTarget.mcpGrantTargetBinding
+            directEnrollment.startDiscoveryPairing(
+                target: discovered,
+                targetID: explicitTarget.targetID,
+                targetBinding: expectedBinding,
+                authorize: {
+                    guard explicitTarget.connectionType == .rdp,
+                          explicitTarget.mcpGrantTargetBinding == expectedBinding else {
+                        throw CompanionTargetRouteError.changed
+                    }
                 }
-            }
-        )
+            )
+        } else {
+            directEnrollment.startDiscoveryPairing(
+                target: discovered,
+                resolveTargetOnBound: { deviceID, invitation, grantBundle in
+                    guard let savedDevice = model.snapshot?.devices.first(where: { $0.id == deviceID }) else {
+                        return nil
+                    }
+                    let session = try await CompanionWorkspaceLauncher.ensureCompanionSession(
+                        for: savedDevice,
+                        fallbackHost: invitation.host,
+                        bundle: grantBundle,
+                        in: modelContext,
+                        sessions: sessions,
+                        devices: model
+                    )
+                    NotificationCenter.default.post(
+                        name: .jtsSelectCompanionSession,
+                        object: session.targetID,
+                        userInfo: ["targetId": session.targetID.uuidString.lowercased()]
+                    )
+                    return (session.targetID, session.mcpGrantTargetBinding)
+                }
+            )
+        }
     }
 
     private func pairWindowsDirect(_ invite: DirectPairingInvitation) {
-        let target = resolveOrCreateWindowsTarget(name: invite.name, host: invite.host)
-        let expectedBinding = target.mcpGrantTargetBinding
-        directEnrollment.startPairing(
-            invitation: invite,
-            isDiscovery: false,
-            targetID: target.targetID,
-            targetBinding: expectedBinding,
-            authorize: {
-                guard target.connectionType == .rdp, target.mcpGrantTargetBinding == expectedBinding else {
-                    throw CompanionTargetRouteError.changed
+        if let explicitTarget = selectedExistingWindowsTarget(fallbackHost: invite.host) {
+            let expectedBinding = explicitTarget.mcpGrantTargetBinding
+            directEnrollment.startPairing(
+                invitation: invite,
+                isDiscovery: false,
+                targetID: explicitTarget.targetID,
+                targetBinding: expectedBinding,
+                authorize: {
+                    guard explicitTarget.connectionType == .rdp,
+                          explicitTarget.mcpGrantTargetBinding == expectedBinding else {
+                        throw CompanionTargetRouteError.changed
+                    }
                 }
+            )
+        } else {
+            directEnrollment.startPairing(
+                invitation: invite,
+                isDiscovery: false,
+                resolveTargetOnBound: { deviceID, invitation, grantBundle in
+                    guard let savedDevice = model.snapshot?.devices.first(where: { $0.id == deviceID }) else {
+                        return nil
+                    }
+                    let session = try await CompanionWorkspaceLauncher.ensureCompanionSession(
+                        for: savedDevice,
+                        fallbackHost: invitation.host,
+                        bundle: grantBundle,
+                        in: modelContext,
+                        sessions: sessions,
+                        devices: model
+                    )
+                    NotificationCenter.default.post(
+                        name: .jtsSelectCompanionSession,
+                        object: session.targetID,
+                        userInfo: ["targetId": session.targetID.uuidString.lowercased()]
+                    )
+                    return (session.targetID, session.mcpGrantTargetBinding)
+                }
+            )
+        }
+    }
+
+    private func openPairedWindowsWorkspace(deviceID: UUID) {
+        let inviteHost = directEnrollment.activeInvitation?.host
+        let bundle = directEnrollment.lastBoundGrantBundle
+        let explicitTargetID = directEnrollment.lastBoundTargetID ?? selectedWindowsTargetID
+        Task { @MainActor in
+            await model.refresh()
+            if let device = model.snapshot?.devices.first(where: { $0.id == deviceID && $0.revokedAt == nil }) {
+                _ = try? await CompanionWorkspaceLauncher.openCompanionWorkspace(
+                    for: device,
+                    explicitTargetID: explicitTargetID,
+                    fallbackHost: inviteHost,
+                    bundle: bundle,
+                    in: modelContext,
+                    sessions: sessions,
+                    devices: model,
+                    openDesktopWindow: true,
+                    connectDesktopImmediately: true
+                )
             }
-        )
+            discoveryBrowser.stop()
+            directEnrollment.reset()
+            dismiss()
+        }
     }
 
     private func pairMacDirect(_ invite: DesktopPairingInvitation) {

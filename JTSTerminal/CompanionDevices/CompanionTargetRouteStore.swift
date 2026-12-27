@@ -18,6 +18,25 @@ nonisolated struct CompanionPendingDesktopAuthorization: Codable, Equatable, Sen
     let expiresAt: Date
 }
 
+/// Durable grant epoch issued during Direct LAN or Relay enrollment, keyed by local `deviceID`
+/// so unassigned pairings (`targetID == nil`), app restarts, and later session bindings never lose
+/// `(pairingID, grantID, fileGrantID, rdpGrantID)`.
+nonisolated struct CompanionDeviceGrantBundle: Codable, Equatable, Sendable {
+    let deviceID: UUID
+    let pairingID: UUID
+    let grantID: UUID
+    var fileGrantID: UUID? = nil
+    var rdpGrantID: UUID? = nil
+}
+
+/// Durable control-only grant fallback recorded when an already-paired device verifies a control
+/// `grantID` (or recovers one from `CompanionJobJournal`), ensuring control auto-verification and
+/// workspace command execution survive app restarts even for devices paired before `deviceGrants` existed.
+nonisolated struct CompanionVerifiedControlGrant: Codable, Equatable, Sendable {
+    let deviceID: UUID
+    let grantID: UUID
+}
+
 nonisolated struct CompanionTargetRouteBinding: Codable, Equatable, Sendable {
     let targetID: UUID
     let targetBinding: String
@@ -51,6 +70,8 @@ actor CompanionTargetRouteStore {
         var version: Int
         var routes: [CompanionTargetRouteBinding]
         var owners: [Owner]?
+        var deviceGrants: [CompanionDeviceGrantBundle]? = nil
+        var verifiedControlGrants: [CompanionVerifiedControlGrant]? = nil
     }
 
     init(persistence: any CompanionDevicePersistence) { self.persistence = persistence }
@@ -60,6 +81,61 @@ actor CompanionTargetRouteStore {
         guard let route = document.routes.first(where: { $0.targetID == targetID }) else { return nil }
         guard route.targetBinding == targetBinding else { throw CompanionTargetRouteError.changed }
         return route
+    }
+
+    func saveDeviceGrantBundle(_ bundle: CompanionDeviceGrantBundle) async throws {
+        guard !mutating else { throw CompanionTargetRouteError.busy }
+        guard Self.validGrantBundle(bundle) else { throw CompanionTargetRouteError.invalid }
+        mutating = true; defer { mutating = false }
+        let (before, original) = try await read()
+        var document = original
+        var grants = document.deviceGrants ?? []
+        grants.removeAll { $0.deviceID == bundle.deviceID }
+        grants.append(bundle)
+        guard grants.count <= 256 else { throw CompanionTargetRouteError.invalid }
+        document.deviceGrants = grants
+        try await save(document, replacing: before)
+        NotificationCenter.default.post(name: .jtsCompanionDeviceTrustChanged, object: bundle.deviceID)
+    }
+
+    func deviceGrantBundle(deviceID: UUID) async throws -> CompanionDeviceGrantBundle? {
+        let (_, document) = try await read()
+        return Self.resolvedGrantBundle(for: deviceID, in: document)
+    }
+
+    func preferredControlGrantID(deviceID: UUID) async throws -> UUID? {
+        let (_, document) = try await read()
+        if let saved = document.deviceGrants?.first(where: { $0.deviceID == deviceID }) {
+            return saved.grantID
+        }
+        if let routeGrant = document.routes.first(where: { $0.deviceID == deviceID })?.grantID {
+            return routeGrant
+        }
+        return document.verifiedControlGrants?.first(where: { $0.deviceID == deviceID })?.grantID
+    }
+
+    func saveVerifiedControlGrant(deviceID: UUID, grantID: UUID) async throws {
+        guard !mutating else { throw CompanionTargetRouteError.busy }
+        let entry = CompanionVerifiedControlGrant(deviceID: deviceID, grantID: grantID)
+        guard Self.validVerifiedControlGrant(entry) else { throw CompanionTargetRouteError.invalid }
+        mutating = true; defer { mutating = false }
+        let (before, original) = try await read()
+        if original.verifiedControlGrants?.first(where: { $0.deviceID == deviceID })?.grantID == grantID {
+            return
+        }
+        var document = original
+        var controlGrants = document.verifiedControlGrants ?? []
+        controlGrants.removeAll { $0.deviceID == deviceID }
+        controlGrants.append(entry)
+        guard controlGrants.count <= 256 else { throw CompanionTargetRouteError.invalid }
+        document.verifiedControlGrants = controlGrants
+        try await save(document, replacing: before)
+        NotificationCenter.default.post(name: .jtsCompanionDeviceTrustChanged, object: deviceID)
+    }
+
+    func routesForDevice(deviceID: UUID) async throws -> [CompanionTargetRouteBinding] {
+        let (_, document) = try await read()
+        return document.routes.filter { $0.deviceID == deviceID }
     }
 
     func bind(targetID: UUID, targetBinding: String, deviceID: UUID, grantID: UUID,
@@ -75,16 +151,28 @@ actor CompanionTargetRouteStore {
         let (before, original) = try await read()
         var document = original
         try Self.checkOwner(targetID: targetID, targetBinding: targetBinding, deviceID: deviceID, document: document)
+        if let storedBundle = document.deviceGrants?.first(where: { $0.deviceID == deviceID && $0.grantID == grantID }) {
+            for (saved, incoming) in [(Optional(storedBundle.pairingID), pairingID),
+                                      (storedBundle.fileGrantID, fileGrantID),
+                                      (storedBundle.rdpGrantID, rdpGrantID)] {
+                if let saved, let incoming, saved != incoming { throw CompanionTargetRouteError.changed }
+            }
+            route.pairingID = pairingID ?? storedBundle.pairingID
+            route.fileGrantID = fileGrantID ?? storedBundle.fileGrantID
+            route.rdpGrantID = rdpGrantID ?? storedBundle.rdpGrantID
+            route.desktopRoute = desktopRoute ?? .companion
+            guard Self.valid(route) else { throw CompanionTargetRouteError.invalid }
+        }
         if let previous = document.routes.first(where: { $0.targetID == targetID && $0.deviceID == deviceID && $0.grantID == grantID }) {
             // A normal bind can omit epoch metadata; it must not erase or rewrite
             // the verified epoch needed to revoke this same control grant.
-            for (old, new) in [(previous.pairingID, pairingID), (previous.fileGrantID, fileGrantID), (previous.rdpGrantID, rdpGrantID)] {
+            for (old, new) in [(previous.pairingID, route.pairingID), (previous.fileGrantID, route.fileGrantID), (previous.rdpGrantID, route.rdpGrantID)] {
                 if let old, let new, old != new { throw CompanionTargetRouteError.changed }
             }
-            route.pairingID = pairingID ?? previous.pairingID
-            route.fileGrantID = fileGrantID ?? previous.fileGrantID
-            route.rdpGrantID = rdpGrantID ?? previous.rdpGrantID
-            route.desktopRoute = desktopRoute ?? previous.desktopRoute
+            route.pairingID = route.pairingID ?? previous.pairingID
+            route.fileGrantID = route.fileGrantID ?? previous.fileGrantID
+            route.rdpGrantID = route.rdpGrantID ?? previous.rdpGrantID
+            route.desktopRoute = desktopRoute ?? previous.desktopRoute ?? route.desktopRoute
             route.desktopGrantID = previous.desktopGrantID
             route.desktopGrantExpiresAt = previous.desktopGrantExpiresAt
             route.pendingDesktopAuthorization = previous.pendingDesktopAuthorization
@@ -98,6 +186,105 @@ actor CompanionTargetRouteStore {
         guard document.routes.count <= 256, (document.owners?.count ?? 0) <= 256 else { throw CompanionTargetRouteError.invalid }
         try await save(document, replacing: before)
         NotificationCenter.default.post(name: .jtsCompanionTargetRouteChanged, object: targetID)
+    }
+
+    /// Binds a paired Windows Companion device to a local `RemoteSession` using its stored
+    /// `CompanionDeviceGrantBundle` (auto-populating `grantID`, `fileGrantID`, `rdpGrantID`,
+    /// `pairingID`, and `desktopRoute`). `allowOwnerUpdate` is reserved exclusively for explicit
+    /// local Human GUI pairing / workspace-open actions so deleted or edited profiles can be re-linked.
+    @discardableResult
+    func bindSavedDeviceToTarget(targetID: UUID,
+                                 targetBinding: String,
+                                 deviceID: UUID,
+                                 bundle explicitBundle: CompanionDeviceGrantBundle? = nil,
+                                 fallbackGrantID: UUID? = nil,
+                                 desktopRoute: CompanionDesktopRoutePreference = .companion,
+                                 allowOwnerUpdate: Bool = false) async throws -> CompanionTargetRouteBinding {
+        guard !mutating else { throw CompanionTargetRouteError.busy }
+        let zero = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        if let explicitBundle {
+            guard explicitBundle.deviceID == deviceID, Self.validGrantBundle(explicitBundle) else {
+                throw CompanionTargetRouteError.invalid
+            }
+        }
+        if let fallbackGrantID {
+            guard deviceID != zero, fallbackGrantID != zero else {
+                throw CompanionTargetRouteError.invalid
+            }
+        }
+        mutating = true; defer { mutating = false }
+        let (before, original) = try await read()
+        var document = original
+        if let explicitBundle {
+            var grants = document.deviceGrants ?? []
+            grants.removeAll { $0.deviceID == deviceID }
+            grants.append(explicitBundle)
+            guard grants.count <= 256 else { throw CompanionTargetRouteError.invalid }
+            document.deviceGrants = grants
+        }
+        let resolvedBundle = explicitBundle ?? Self.resolvedGrantBundle(for: deviceID, in: document)
+        let existingDeviceRoute = document.routes.first { $0.deviceID == deviceID }
+        let savedControlGrantID = document.verifiedControlGrants?.first { $0.deviceID == deviceID }?.grantID
+        guard let grantID = resolvedBundle?.grantID ?? existingDeviceRoute?.grantID ?? savedControlGrantID ?? fallbackGrantID else {
+            throw CompanionTargetRouteError.invalid
+        }
+        if resolvedBundle == nil {
+            var controlGrants = document.verifiedControlGrants ?? []
+            controlGrants.removeAll { $0.deviceID == deviceID }
+            controlGrants.append(CompanionVerifiedControlGrant(deviceID: deviceID, grantID: grantID))
+            guard controlGrants.count <= 256 else { throw CompanionTargetRouteError.invalid }
+            document.verifiedControlGrants = controlGrants
+        }
+        var route = CompanionTargetRouteBinding(
+            targetID: targetID,
+            targetBinding: targetBinding,
+            deviceID: deviceID,
+            grantID: grantID,
+            fileGrantID: resolvedBundle?.fileGrantID ?? existingDeviceRoute?.fileGrantID,
+            rdpGrantID: resolvedBundle?.rdpGrantID ?? existingDeviceRoute?.rdpGrantID,
+            pairingID: resolvedBundle?.pairingID ?? existingDeviceRoute?.pairingID,
+            desktopRoute: desktopRoute
+        )
+        if let previous = document.routes.first(where: {
+            $0.targetID == targetID &&
+            $0.targetBinding == targetBinding &&
+            $0.deviceID == deviceID &&
+            $0.grantID == route.grantID &&
+            $0.pairingID == route.pairingID
+        }) {
+            route.desktopGrantID = previous.desktopGrantID
+            route.desktopGrantExpiresAt = previous.desktopGrantExpiresAt
+            route.pendingDesktopAuthorization = previous.pendingDesktopAuthorization
+        }
+        guard Self.valid(route) else { throw CompanionTargetRouteError.invalid }
+
+        var displacedTargetIDs: [UUID] = []
+        if allowOwnerUpdate {
+            displacedTargetIDs = document.routes
+                .filter { $0.deviceID == deviceID && $0.targetID != targetID }
+                .map(\.targetID)
+            document.routes.removeAll { $0.targetID == targetID || $0.deviceID == deviceID }
+            var owners = document.owners ?? []
+            owners.removeAll { $0.targetID == targetID || $0.deviceID == deviceID }
+            owners.append(Owner(targetID: targetID, targetBinding: targetBinding, deviceID: deviceID))
+            document.owners = owners
+        } else {
+            try Self.checkOwner(targetID: targetID, targetBinding: targetBinding, deviceID: deviceID, document: document)
+            if !(document.owners ?? []).contains(where: { $0.deviceID == deviceID }) {
+                document.owners = (document.owners ?? []) + [Owner(targetID: targetID, targetBinding: targetBinding, deviceID: deviceID)]
+            }
+            document.routes.removeAll { $0.targetID == targetID }
+        }
+        document.routes.append(route)
+        guard document.routes.count <= 256, (document.owners?.count ?? 0) <= 256 else {
+            throw CompanionTargetRouteError.invalid
+        }
+        try await save(document, replacing: before)
+        for displaced in displacedTargetIDs {
+            NotificationCenter.default.post(name: .jtsCompanionTargetRouteChanged, object: displaced)
+        }
+        NotificationCenter.default.post(name: .jtsCompanionTargetRouteChanged, object: targetID)
+        return route
     }
 
     /// Called only after a pinned Windows signature confirms durable desktop
@@ -208,7 +395,15 @@ actor CompanionTargetRouteStore {
             document.owners = document.routes.map { Owner(targetID: $0.targetID, targetBinding: $0.targetBinding, deviceID: $0.deviceID) }
             document.version = 2
         }
+        let deviceGrants = document.deviceGrants ?? []
+        let verifiedControlGrants = document.verifiedControlGrants ?? []
         guard let owners = document.owners, owners.count <= 256,
+              deviceGrants.count <= 256,
+              Set(deviceGrants.map(\.deviceID)).count == deviceGrants.count,
+              deviceGrants.allSatisfy(Self.validGrantBundle),
+              verifiedControlGrants.count <= 256,
+              Set(verifiedControlGrants.map(\.deviceID)).count == verifiedControlGrants.count,
+              verifiedControlGrants.allSatisfy(Self.validVerifiedControlGrant),
               Set(owners.map(\.deviceID)).count == owners.count,
               Set(owners.map(\.targetID)).count == owners.count,
               owners.allSatisfy({ $0.targetID != UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)) &&
@@ -216,6 +411,36 @@ actor CompanionTargetRouteStore {
               document.routes.allSatisfy({ route in owners.contains(Owner(targetID: route.targetID,
                   targetBinding: route.targetBinding, deviceID: route.deviceID)) }) else { throw CompanionTargetRouteError.invalid }
         return (text, document)
+    }
+
+    private static func resolvedGrantBundle(for deviceID: UUID, in document: Document) -> CompanionDeviceGrantBundle? {
+        if let saved = document.deviceGrants?.first(where: { $0.deviceID == deviceID }) {
+            return saved
+        }
+        if let route = document.routes.first(where: { $0.deviceID == deviceID }),
+           let pairingID = route.pairingID {
+            return CompanionDeviceGrantBundle(
+                deviceID: deviceID,
+                pairingID: pairingID,
+                grantID: route.grantID,
+                fileGrantID: route.fileGrantID,
+                rdpGrantID: route.rdpGrantID
+            )
+        }
+        return nil
+    }
+
+    private static func validGrantBundle(_ value: CompanionDeviceGrantBundle) -> Bool {
+        let zero = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        let grants = [value.grantID, value.fileGrantID, value.rdpGrantID, value.pairingID].compactMap { $0 }
+        return value.deviceID != zero && value.pairingID != zero && value.grantID != zero &&
+            value.fileGrantID != zero && value.rdpGrantID != zero &&
+            Set(grants).count == grants.count
+    }
+
+    private static func validVerifiedControlGrant(_ value: CompanionVerifiedControlGrant) -> Bool {
+        let zero = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        return value.deviceID != zero && value.grantID != zero && value.deviceID != value.grantID
     }
 
     private func save(_ document: Document, replacing previous: String?) async throws {
@@ -249,5 +474,6 @@ actor CompanionTargetRouteStore {
 extension Notification.Name {
     static let jtsCompanionTargetRouteChanged = Notification.Name("jts.companion.target-route-changed")
     static let jtsCompanionDeviceTrustChanged = Notification.Name("jts.companion.device-trust-changed")
+    static let jtsSelectCompanionSession = Notification.Name("jts.companion.select-session")
 }
 #endif

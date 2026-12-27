@@ -446,6 +446,11 @@ struct ServerSidebarRow: View {
         case .localShell:
             return language.localized("Local shell", "本地 Shell")
         case .rdp:
+            #if ENABLE_RDP_2
+            if session.port != 3_389 || CompanionDesktopRuntime.shared.routes[session.targetID] == .companion {
+                return "Companion · \(session.host)"
+            }
+            #endif
             return "RDP · \(session.host)"
         case .macDesktop:
             return "Mac · \(session.host)"

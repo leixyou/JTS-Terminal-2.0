@@ -23,6 +23,15 @@ extension CompanionDeviceMCPHandler {
                 let bundle = try CompanionPublicEnrollment(request.arguments["enrollment"] as? [String: Any] ?? [:])
                 deviceID = try await devices.importPublicDevice(name: bundle.name, relayURL: bundle.relayURL,
                     peerSPKI: bundle.peerSPKI, peerDeviceID: bundle.peerDeviceID, compatibility: bundle.compatibility)
+                try await bindings.saveDeviceGrantBundle(
+                    CompanionDeviceGrantBundle(
+                        deviceID: deviceID,
+                        pairingID: bundle.pairingID,
+                        grantID: bundle.grantID,
+                        fileGrantID: bundle.fileGrantID,
+                        rdpGrantID: bundle.rdpGrantID
+                    )
+                )
                 grantID = bundle.grantID; fileGrantID = bundle.fileGrantID; rdpGrantID = bundle.rdpGrantID; pairingID = bundle.pairingID
             } else {
                 deviceID = try CompanionDeviceMCPRequest.identifier("deviceId", request.arguments)

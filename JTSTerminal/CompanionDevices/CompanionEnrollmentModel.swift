@@ -143,6 +143,18 @@ final class CompanionEnrollmentModel {
             let deviceID = try await devices.importPublicDevice(name: bundle.name, relayURL: code.relayOrigin,
                 peerSPKI: bundle.peerSPKI, peerDeviceID: bundle.peerDeviceID, compatibility: bundle.allowWindows10TLS12 ?? false)
             record.deviceID = deviceID; try await save(record)
+            if let pairingUUID = UUID(uuidString: bundle.pairingID),
+               let grantUUID = UUID(uuidString: bundle.grantID) {
+                try? await bindings.saveDeviceGrantBundle(
+                    CompanionDeviceGrantBundle(
+                        deviceID: deviceID,
+                        pairingID: pairingUUID,
+                        grantID: grantUUID,
+                        fileGrantID: UUID(uuidString: bundle.fileGrantID),
+                        rdpGrantID: UUID(uuidString: bundle.rdpGrantID)
+                    )
+                )
+            }
             try authorize()
             if let targetID = record.targetID, let targetBinding = record.targetBinding {
                 try await bindings.requireAssignment(targetID: targetID, targetBinding: targetBinding, deviceID: deviceID)

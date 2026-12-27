@@ -221,11 +221,25 @@ private struct RDPDesktopWindowContent: View {
     let toggleFullScreen: () -> Void
     @ObservedObject private var companion = CompanionDesktopRuntime.shared
     @State private var devices = CompanionDevicesModel.shared
-    @State private var route: CompanionDesktopRoutePreference = .rdp
+    @State private var route: CompanionDesktopRoutePreference
+    @State private var isRouteResolved: Bool
     @State private var routeError: String?
     @State private var activeTransportLabel: String?
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(AppLanguage.storageKey) private var languageRawValue = AppLanguage.defaultLanguage.rawValue
+
+    init(target: RemoteSession,
+         runtime: RDPDesktopRuntimeStore,
+         openProperties: @escaping () -> Void,
+         toggleFullScreen: @escaping () -> Void) {
+        self.target = target
+        self.runtime = runtime
+        self.openProperties = openProperties
+        self.toggleFullScreen = toggleFullScreen
+        let cached = CompanionDesktopRuntime.shared.routes[target.targetID]
+        _route = State(initialValue: cached ?? .rdp)
+        _isRouteResolved = State(initialValue: cached != nil)
+    }
 
     private var palette: WorkspacePalette { WorkspacePalette(colorScheme: colorScheme) }
 
@@ -267,7 +281,16 @@ private struct RDPDesktopWindowContent: View {
                 .background(.bar)
                 Divider()
             }
-            if route == .companion {
+            if !isRouteResolved {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.regular)
+                    Text(language.localized("Loading Windows workspace…", "正在加载 Windows 工作区…"))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.secondaryText)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(palette.windowBackground)
+            } else if route == .companion {
                 CompanionDesktopWorkspace(target: target, toggleFullScreen: toggleFullScreen)
             } else {
                 RDPDesktopWindowSurface(target: target, presentation: runtime.presentation(for: target),
@@ -294,6 +317,7 @@ private struct RDPDesktopWindowContent: View {
                     : language.localized("Relay", "公网中继")
             }
         }
+        isRouteResolved = true
     }
 
     private var routePicker: some View {
@@ -308,7 +332,7 @@ private struct RDPDesktopWindowContent: View {
         })) {
             Text(language.localized("RDP", "RDP"))
                 .tag(CompanionDesktopRoutePreference.rdp)
-            Text(language.localized("Companion (Experimental)", "Companion（实验性）"))
+            Text(language.localized("Companion Desktop", "Companion 桌面"))
                 .tag(CompanionDesktopRoutePreference.companion)
         }
         .pickerStyle(.segmented)

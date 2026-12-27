@@ -304,6 +304,11 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .jtsRDPDesktopRequested)) { notification in
             navigateToRDPDesktop(from: notification)
         }
+        #if ENABLE_RDP_2
+        .onReceive(NotificationCenter.default.publisher(for: .jtsSelectCompanionSession)) { notification in
+            selectCompanionSession(from: notification)
+        }
+        #endif
         .onChange(of: sessions.map(\.persistentModelID)) { _, _ in
             reconcileSelectedSessionIfNeeded()
             #if ENABLE_RDP_2
@@ -996,6 +1001,20 @@ struct ContentView: View {
         MainWindowLifecycle.ensureMainWindowVisible()
         #endif
     }
+
+    #if ENABLE_RDP_2
+    private func selectCompanionSession(from notification: Notification) {
+        let targetID = (notification.object as? UUID)
+            ?? (notification.userInfo?["targetId"] as? String).flatMap(UUID.init(uuidString:))
+        guard let targetID,
+              let session = sessions.first(where: { $0.targetID == targetID && $0.connectionType == .rdp }) else {
+            return
+        }
+        sidebarSearchText = ""
+        selectedSessionID = session.persistentModelID
+        selectedWorkspaceFeature = .desktop
+    }
+    #endif
 
     private func openServerPropertiesWindow(for session: RemoteSession) {
         guard closeServerPropertiesWindow(clearDetachedDraft: false) else {
