@@ -167,6 +167,23 @@ final class CompanionServiceRuntimeTests: XCTestCase {
         await runtime.invalidate()
     }
 
+    func testSerializedKeepaliveWaitsCleanlyForIncomingControlRPC() async throws {
+        let keepaliveEntered = expectation(description: "serialized keepalive entered")
+        let session = RuntimeFixture(.serializedBlockedHeartbeat, onWait: { keepaliveEntered.fulfill() })
+        let runtime = CompanionServiceRuntime(factory: { _ in session }, heartbeatInterval: 5_000_000)
+        _ = try await reply(runtime, request(.open, configuration))
+        await fulfillment(of: [keepaliveEntered], timeout: 2)
+        let command = try request(.status, CompanionIPCGrant(grantID: UUID()))
+        let pending = Task { try await self.reply(runtime, command) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await session.releaseWaiter()
+        let result = try await pending.value
+        XCTAssertTrue(result.ok)
+        let facts = await session.facts()
+        XCTAssertEqual(facts.commands, 1)
+        await runtime.invalidate()
+    }
+
     func testMalformedFrameDoesNotCreateRoute() async {
         let runtime = CompanionServiceRuntime(factory: { _ in XCTFail("factory invoked"); return RuntimeFixture() })
         let result = await runtime.handle(Data("{}".utf8))
@@ -180,13 +197,15 @@ final class CompanionServiceRuntimeTests: XCTestCase {
 }
 
 private actor RuntimeFixture: CompanionRuntimeSession {
-    enum Mode { case normal, remoteDenied, transportFailed, blockedConnect, blockedCommand, heartbeatFailed }
+    enum Mode { case normal, remoteDenied, transportFailed, blockedConnect, blockedCommand, heartbeatFailed, serializedBlockedHeartbeat }
     struct Facts { let connects, commands: Int; let closed: Bool }
     private let mode: Mode
     private let onWait, onClose: @Sendable () -> Void
     private var waiter: CheckedContinuation<Void, Error>?
+    private var didBlockHeartbeat = false
     private var connects = 0, commands = 0
     private var closed = false
+    nonisolated var usesSerializedKeepalive: Bool { mode == .serializedBlockedHeartbeat }
 
     init(_ mode: Mode = .normal, onWait: @escaping @Sendable () -> Void = {}, onClose: @escaping @Sendable () -> Void = {}) {
         self.mode = mode; self.onWait = onWait; self.onClose = onClose
@@ -197,8 +216,16 @@ private actor RuntimeFixture: CompanionRuntimeSession {
         guard !closed else { throw CompanionTransportError.connectionClosed }
         return UUID().uuidString.lowercased()
     }
-    func heartbeat() throws {
+    func heartbeat() async throws {
         if mode == .heartbeatFailed { throw CompanionTransportError.connectionClosed }
+        if mode == .serializedBlockedHeartbeat, !didBlockHeartbeat {
+            didBlockHeartbeat = true
+            try await wait()
+        }
+    }
+    func releaseWaiter() {
+        let pending = waiter; waiter = nil
+        pending?.resume()
     }
     func execute(_ request: CompanionIPCRequest) async throws -> Data {
         commands += 1

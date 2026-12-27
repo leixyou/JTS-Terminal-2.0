@@ -15,6 +15,8 @@ public actor CompanionDesktopClient {
     private var pending: Pending?
     private var delivery: (milliseconds: Int, bytes: Int)?
     private var retiredGenerations: [UUID] = []
+    private var readBuffer = Data()
+    private var readOffset = 0
     private struct Pending {
         let id: String
         let operation: String
@@ -36,6 +38,7 @@ public actor CompanionDesktopClient {
     }
     public func close() async {
         epoch = UUID(); connected = false; delivery = nil; retiredGenerations.removeAll()
+        readBuffer.removeAll(keepingCapacity: false); readOffset = 0
         reader?.cancel(); reader = nil
         let waiting = pending; pending = nil
         waiting?.timeout.cancel(); waiting?.continuation.resume(throwing: CompanionDesktopError.disconnected)
@@ -91,31 +94,40 @@ public actor CompanionDesktopClient {
     private func readLoop(_ token: UUID) async {
         do {
             while connected, token == epoch, !Task.isCancelled {
-                let started = ContinuousClock.now
+                // Wait for the next frame header before starting the delivery timer so
+                // inter-frame idle intervals are never mistaken for network congestion.
                 let header = try await readExactly(4)
+                let started = ContinuousClock.now
                 let length = header.reduce(0) { ($0 << 8) | Int($1) }
                 guard (1...CompanionDesktopWire.maximumBytes).contains(length) else { throw CompanionDesktopError.invalidFrame }
-                let value = try CompanionDesktopWire.decode(await readExactly(length))
+                let payloadBytes = try await readExactly(length)
+                let transferElapsed = started.duration(to: .now)
+                let value = try CompanionDesktopWire.decode(payloadBytes)
                 guard token == epoch else { return }
-                if retiredGenerations.contains(value.generation) {
-                    if value.id == nil { continue }
-                    throw CompanionDesktopError.sessionChanged
+                let zeroGeneration = UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))
+                let isSyntheticBrokerError = value.kind == "response"
+                    && value.body["errorCode"] != nil
+                    && value.generation == zeroGeneration
+                if !isSyntheticBrokerError {
+                    if retiredGenerations.contains(value.generation) {
+                        if value.id == nil { continue }
+                        throw CompanionDesktopError.sessionChanged
+                    }
+                    if generation != value.generation {
+                        retiredGenerations.append(generation)
+                        if retiredGenerations.count > 64 { retiredGenerations.removeFirst() }
+                    }
+                    generation = value.generation; sessionId = value.sessionId
                 }
-                if generation != value.generation {
-                    retiredGenerations.append(generation)
-                    if retiredGenerations.count > 64 { retiredGenerations.removeFirst() }
-                }
-                generation = value.generation; sessionId = value.sessionId
                 if value.id == nil, ["state", "frame"].contains(value.kind) {
+                    if value.kind == "frame" {
+                        let seconds = Double(transferElapsed.components.seconds) + Double(transferElapsed.components.attoseconds) / 1e18
+                        delivery = (max(1, min(30_000, Int(seconds * 1000))), length)
+                    }
                     // Decode every encoded H.264 frame in order. Only decoded
                     // images are replaced; compressed reference frames survive.
                     if let handler { await handler(value) }
                     guard connected, epoch == token, !Task.isCancelled else { return }
-                    if value.kind == "frame" {
-                        let elapsed = started.duration(to: .now)
-                        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-                        delivery = (max(1, min(30_000, Int(seconds * 1000))), length)
-                    }
                 } else {
                     guard let waiting = pending, value.id == waiting.id, value.operation == waiting.operation,
                           ["response", "frame"].contains(value.kind) else {
@@ -133,14 +145,29 @@ public actor CompanionDesktopClient {
         await close()
     }
     private func readExactly(_ count: Int) async throws -> Data {
-        var data = Data()
-        while data.count < count {
+        while readBuffer.count - readOffset < count {
             try Task.checkCancellation()
-            let limit = min(CompanionIPCLaneState.chunkLimit, count - data.count)
-            let bytes = try await lane.read(maximumBytes: limit)
-            guard !bytes.isEmpty, bytes.count <= limit else { throw CompanionDesktopError.invalidFrame }
-            data.append(bytes)
+            if readOffset > 0 {
+                if readOffset == readBuffer.count {
+                    readBuffer.removeAll(keepingCapacity: true)
+                } else {
+                    readBuffer = Data(readBuffer[readOffset...])
+                }
+                readOffset = 0
+            }
+            let bytes = try await lane.read(maximumBytes: CompanionIPCLaneState.chunkLimit)
+            guard !bytes.isEmpty, bytes.count <= CompanionIPCLaneState.chunkLimit else {
+                throw CompanionDesktopError.invalidFrame
+            }
+            readBuffer.append(bytes)
         }
-        return data
+        let end = readOffset + count
+        let slice = readBuffer.subdata(in: readOffset..<end)
+        readOffset = end
+        if readOffset == readBuffer.count {
+            readBuffer.removeAll(keepingCapacity: true)
+            readOffset = 0
+        }
+        return slice
     }
 }

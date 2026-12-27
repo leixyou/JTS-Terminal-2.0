@@ -784,16 +784,44 @@ struct CompanionDevicesView: View {
         )
     }
 
+    static func preferredLinkedSession(for device: CompanionSavedDevice,
+                                       in sessions: [RemoteSession],
+                                       boundTargetIDs: Set<UUID>) -> RemoteSession? {
+        let rdpSessions = sessions.filter { $0.connectionType == .rdp }
+        if !boundTargetIDs.isEmpty,
+           let exactBound = rdpSessions.first(where: { boundTargetIDs.contains($0.targetID) }) {
+            return exactBound
+        }
+        let matching = rdpSessions.filter { session in
+            device.directHost?.caseInsensitiveCompare(session.host) == .orderedSame ||
+                session.name.caseInsensitiveCompare(device.name) == .orderedSame
+        }
+        return matching.max { lhs, rhs in
+            let lhsHost = device.directHost?.caseInsensitiveCompare(lhs.host) == .orderedSame
+            let rhsHost = device.directHost?.caseInsensitiveCompare(rhs.host) == .orderedSame
+            if lhsHost != rhsHost { return !lhsHost && rhsHost }
+            if lhs.mcpEnabled != rhs.mcpEnabled { return !lhs.mcpEnabled && rhs.mcpEnabled }
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt < rhs.updatedAt }
+            return lhs.createdAt < rhs.createdAt
+        }
+    }
+
+    static func preferredLinkedSession(for device: CompanionSavedDevice,
+                                       in sessions: [RemoteSession],
+                                       boundTargetID: UUID?) -> RemoteSession? {
+        preferredLinkedSession(
+            for: device,
+            in: sessions,
+            boundTargetIDs: boundTargetID.map { [$0] } ?? []
+        )
+    }
+
     private func linkedWindowsSession(for device: CompanionSavedDevice) -> RemoteSession? {
-        if let boundIDs = boundTargetIDsByDevice[device.id],
-           let boundSession = sessions.first(where: { $0.connectionType == .rdp && boundIDs.contains($0.targetID) }) {
-            return boundSession
-        }
-        return sessions.first { session in
-            session.connectionType == .rdp &&
-            (device.directHost?.caseInsensitiveCompare(session.host) == .orderedSame ||
-             session.name.caseInsensitiveCompare(device.name) == .orderedSame)
-        }
+        Self.preferredLinkedSession(
+            for: device,
+            in: sessions,
+            boundTargetIDs: boundTargetIDsByDevice[device.id] ?? []
+        )
     }
 
     private func openWindowsWorkspace(for device: CompanionSavedDevice) {

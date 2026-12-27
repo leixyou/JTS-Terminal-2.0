@@ -5,10 +5,15 @@ import JTSCompanionTransport
 
 /// One explicitly paired control route. No desktop state, arbitrary byte forwarding or permission creation.
 protocol CompanionRuntimeSession: Sendable {
+    var usesSerializedKeepalive: Bool { get }
     func connect() async throws -> String
     func heartbeat() async throws
     func execute(_ request: CompanionIPCRequest) async throws -> Data
     func close() async
+}
+
+extension CompanionRuntimeSession {
+    var usesSerializedKeepalive: Bool { false }
 }
 
 enum CompanionRuntimeSessionFactory {
@@ -22,11 +27,15 @@ enum CompanionRuntimeSessionFactory {
 }
 
 actor DirectCompanionRuntimeSession: CompanionRuntimeSession {
+    nonisolated var usesSerializedKeepalive: Bool { true }
     private let identity: RelayIdentity
     private let peer: PairedCompanionDevice
     private let connector: DirectCompanionConnector
     private var channel: (any CompanionSecureChannel)?
     private var control: CompanionControlClient?
+    private var lastKeepaliveGrantID: UUID?
+    private var lastActivity = ContinuousClock.now
+    private let idleKeepaliveInterval: Duration = .seconds(45)
 
     init(_ input: CompanionIPCOpen) throws {
         try input.validate()
@@ -44,45 +53,65 @@ actor DirectCompanionRuntimeSession: CompanionRuntimeSession {
         }
         channel = secure
         control = client
+        lastActivity = .now
         return sessionID
     }
 
     func heartbeat() async throws {
-        // Direct LAN TCP connections rely on TCP keepalive and per-operation control timeouts; no HTTP relay presence.
-        guard channel != nil, control != nil else { throw CompanionTransportError.connectionClosed }
+        // Windows ControlDispatcher closes idle control streams after 90s without a frame.
+        // Send a lightweight status probe after 45s of inactivity once a grant has been verified.
+        guard channel != nil, let client = control else { throw CompanionTransportError.connectionClosed }
+        guard let grantID = lastKeepaliveGrantID else { return }
+        guard lastActivity.duration(to: .now) >= idleKeepaliveInterval else { return }
+        do {
+            _ = try await client.status(grantID: grantID)
+            lastActivity = .now
+        } catch CompanionControlError.remote {
+            // A remote grant denial proves the TCP/mTLS transport is alive; stop probing this grant.
+            lastKeepaliveGrantID = nil
+            lastActivity = .now
+        }
     }
 
     func execute(_ request: CompanionIPCRequest) async throws -> Data {
         guard let client = control else { throw CompanionTransportError.authenticationRequired }
+        let reply: Data
         switch request.operation {
         case .authorizeDesktop:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCDesktopAuthorization.self)
-            return try CompanionIPCCodec.encodePayload(await client.authorizeDesktop(
+            reply = try CompanionIPCCodec.encodePayload(await client.authorizeDesktop(
                 input, identity: identity, authorityOrigin: DirectCompanionLimits.authorityOrigin, peerSPKI: peer.publicKeySPKI))
         case .status:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
-            return try CompanionIPCCodec.encodePayload(await client.status(grantID: input.grantID))
+            reply = try CompanionIPCCodec.encodePayload(await client.status(grantID: input.grantID))
+            lastKeepaliveGrantID = input.grantID
         case .submit:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCSubmit.self)
-            return try CompanionIPCCodec.encodePayload(await client.submit(jobID: input.jobID, grantID: input.grantID,
+            reply = try CompanionIPCCodec.encodePayload(await client.submit(jobID: input.jobID, grantID: input.grantID,
                 kind: input.kind, deadline: Date(timeIntervalSince1970: Double(input.deadlineUnixMilliseconds) / 1000),
                 payload: input.payload, allowDisconnected: input.allowDisconnected))
+            lastKeepaliveGrantID = input.grantID
         case .job, .cancel:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCJob.self)
             let receipt = request.operation == .job
                 ? try await client.job(jobID: input.jobID, grantID: input.grantID)
                 : try await client.cancel(jobID: input.jobID, grantID: input.grantID)
-            return try CompanionIPCCodec.encodePayload(receipt)
+            reply = try CompanionIPCCodec.encodePayload(receipt)
+            lastKeepaliveGrantID = input.grantID
         case .output:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCOutput.self)
-            return try CompanionIPCCodec.encodePayload(await client.output(jobID: input.jobID, grantID: input.grantID,
+            reply = try CompanionIPCCodec.encodePayload(await client.output(jobID: input.jobID, grantID: input.grantID,
                 offset: input.offset, maximumBytes: input.maximumBytes))
+            lastKeepaliveGrantID = input.grantID
         default: throw CompanionControlError.invalidRequest
         }
+        lastActivity = .now
+        return reply
     }
 
     func close() async {
         control = nil
+        lastKeepaliveGrantID = nil
         let previous = channel
         channel = nil
         await previous?.close()

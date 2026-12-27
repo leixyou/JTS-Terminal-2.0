@@ -12,12 +12,25 @@ extension CompanionDevicesModel {
         guard let route = routes[deviceID], !route.busy else { throw deviceFailure("DEVICE_BUSY", "The device is unavailable or another operation is in progress.") }
         _ = try await relayConfiguration(deviceID: deviceID, grantID: grantID)
         try authorize()
+        let reusedExistingRoute = route.hasRoute
         if !route.hasRoute { await connect(deviceID: deviceID, authorize: authorize) }
         try authorize()
         guard route.hasRoute else { throw deviceFailure(route.errorCode ?? "DEVICE_CONNECTION_FAILED", "The independent Companion route did not connect.") }
         // Revalidate the Windows grant on each MCP request rather than treating cached UI state as authority.
         await checkGrant(grantID.uuidString, deviceID: deviceID, authorize: authorize)
         try authorize()
+        // A peer may close an idle TCP control socket before the next MCP request arrives.
+        // Reconnect once if a previously cached route lost transport during read-only grant check
+        // (never retry on a remote denial or local revocation).
+        if reusedExistingRoute, !route.hasRoute,
+           route.errorCode == "CONTROL_CONNECTION_FAILED" || route.errorCode == "CONNECTION_CLOSED" {
+            await connect(deviceID: deviceID, authorize: authorize)
+            try authorize()
+            if route.hasRoute {
+                await checkGrant(grantID.uuidString, deviceID: deviceID, authorize: authorize)
+                try authorize()
+            }
+        }
         guard route.hasRoute, route.verifiedGrant == grantID, route.errorCode == nil else {
             throw deviceFailure(route.errorCode ?? "DEVICE_GRANT_NOT_VERIFIED", "Windows did not validate the bound control grant.")
         }

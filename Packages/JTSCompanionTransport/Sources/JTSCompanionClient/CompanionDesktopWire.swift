@@ -31,6 +31,7 @@ public enum DesktopJSONValue: Codable, Equatable, Sendable {
         case .object(let x): try value.encode(x)
         }
     }
+    public var boolValue: Bool? { if case .bool(let x) = self { return x }; return nil }
     public var stringValue: String? { if case .string(let x) = self { return x }; return nil }
     public var integerValue: Int64? { if case .integer(let x) = self { return x }; return nil }
     public var objectValue: [String: DesktopJSONValue]? { if case .object(let x) = self { return x }; return nil }
@@ -74,12 +75,18 @@ public enum CompanionDesktopWire {
     }
     public static func decode(_ data: Data) throws -> CompanionDesktopEnvelope {
         do {
-            try StrictCompanionJSON.validateDesktop(data, requiredKeys: ["version", "kind", "id", "operation", "generation", "sessionId", "body", "payloadBase64"])
+            try StrictCompanionJSON.validateDesktop(
+                data,
+                requiredKeys: ["version", "kind", "id", "operation", "generation", "sessionId", "body", "payloadBase64"],
+                canonicalBase64Keys: ["payloadBase64"],
+                nullableBase64Keys: ["payloadBase64"]
+            )
             let value = try JSONDecoder().decode(CompanionDesktopEnvelope.self, from: data)
-            try validate(value); return value
+            try validate(value, skipBase64Revalidation: true)
+            return value
         } catch { throw CompanionDesktopError.invalidFrame }
     }
-    private static func validate(_ value: CompanionDesktopEnvelope) throws {
+    private static func validate(_ value: CompanionDesktopEnvelope, skipBase64Revalidation: Bool = false) throws {
         guard value.version == 1, ["request", "response", "state", "frame"].contains(value.kind),
               (0...Int(Int32.max)).contains(value.sessionId), value.body.count <= 64,
               value.id.map({ UUID(uuidString: $0) != nil }) ?? true,
@@ -87,8 +94,15 @@ public enum CompanionDesktopWire {
                   (65...90).contains($0) || (97...122).contains($0) || $0 == 46
               }) }) ?? true else { throw CompanionDesktopError.invalidFrame }
         if let text = value.payloadBase64 {
-            guard value.kind == "frame", let bytes = Data(base64Encoded: text), !bytes.isEmpty,
-                  bytes.count <= 6 * 1024 * 1024, bytes.base64EncodedString() == text else { throw CompanionDesktopError.invalidFrame }
+            guard value.kind == "frame", !text.isEmpty else { throw CompanionDesktopError.invalidFrame }
+            let encodedCount = text.utf8.count
+            // Exact decoded byte count for valid canonical base64 (4 chars -> 3 bytes minus '=' padding).
+            let padding = text.hasSuffix("==") ? 2 : (text.hasSuffix("=") ? 1 : 0)
+            let decodedCount = (encodedCount / 4) * 3 - padding
+            guard (1...(6 * 1024 * 1024)).contains(decodedCount) else { throw CompanionDesktopError.invalidFrame }
+            if !skipBase64Revalidation {
+                guard StrictCompanionJSON.isCanonicalBase64(text) else { throw CompanionDesktopError.invalidFrame }
+            }
         }
     }
 }

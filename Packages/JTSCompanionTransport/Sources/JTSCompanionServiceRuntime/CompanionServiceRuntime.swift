@@ -18,6 +18,8 @@ public actor CompanionServiceRuntime {
     private var heartbeat: Task<Void, Never>?
     private var seen = Set<UUID>()
     private var busy = false
+    private var keepaliveActive = false
+    private var keepaliveWaiters: [CheckedContinuation<Void, Never>] = []
     private var invalidated = false
     private var laneRuntime: CompanionLaneServiceRuntime?
 
@@ -62,6 +64,10 @@ public actor CompanionServiceRuntime {
             default:
                 // Validate before taking the in-flight slot or touching a remote endpoint.
                 try validateOperation(request)
+                if keepaliveActive {
+                    await withCheckedContinuation { keepaliveWaiters.append($0) }
+                    try Task.checkCancellation()
+                }
                 guard !busy else { return failure(request, "OPERATION_IN_PROGRESS") }
                 guard phase == "connected", let current = session else { return failure(request, "NOT_CONNECTED") }
                 let expected = generation
@@ -148,7 +154,12 @@ public actor CompanionServiceRuntime {
                 do {
                     while !Task.isCancelled {
                         try await Task.sleep(nanoseconds: heartbeatInterval)
-                        try await route.heartbeat()
+                        guard let self else { return }
+                        if route.usesSerializedKeepalive {
+                            try await self.runSerializedHeartbeat(expected: expected, route: route)
+                        } else {
+                            try await route.heartbeat()
+                        }
                     }
                 } catch {
                     if !Task.isCancelled { await self?.heartbeatFailed(expected) }
@@ -159,6 +170,20 @@ public actor CompanionServiceRuntime {
             if expected == generation { await shutdown(phase: "failed") }
             throw error
         }
+    }
+
+    private func runSerializedHeartbeat(expected: UUID, route: any CompanionRuntimeSession) async throws {
+        guard expected == generation, !invalidated, phase == "connected", !busy, !keepaliveActive else { return }
+        keepaliveActive = true
+        busy = true
+        defer {
+            busy = false
+            keepaliveActive = false
+            let waiters = keepaliveWaiters
+            keepaliveWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
+        try await route.heartbeat()
     }
 
     private func heartbeatFailed(_ expected: UUID) async {
@@ -172,6 +197,9 @@ public actor CompanionServiceRuntime {
         session = nil; sessionID = nil; phase = next
         opening?.cancel(); opening = nil
         heartbeat?.cancel(); heartbeat = nil
+        let waiters = keepaliveWaiters
+        keepaliveWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
         await previous?.close()
     }
 

@@ -31,6 +31,7 @@ final class PinnedTLSEngine {
     deinit { jts_tls_free(handle) }
 
     var authenticated: Bool { jts_tls_is_authenticated(handle) == 1 }
+    var pendingOutgoingCount: Int { Int(jts_tls_pending_outgoing(handle)) }
 
     func handshake() throws -> Bool {
         let status = jts_tls_handshake(handle)
@@ -46,11 +47,14 @@ final class PinnedTLSEngine {
     }
 
     func drain() throws -> Data? {
-        var result = Data(count: RelayLimits.webSocketMessageBytes)
+        let pending = pendingOutgoingCount
+        guard pending > 0 else { return nil }
+        let capacity = min(pending, RelayLimits.webSocketMessageBytes)
+        var result = Data(count: capacity)
         var written = 0
         let status = result.withUnsafeMutableBytes {
             jts_tls_drain(handle, $0.bindMemory(to: UInt8.self).baseAddress,
-                          RelayLimits.webSocketMessageBytes, &written)
+                          capacity, &written)
         }
         guard status >= 0 else { throw CompanionTransportError.tlsHandshakeFailed }
         guard status == 1 else { return nil }

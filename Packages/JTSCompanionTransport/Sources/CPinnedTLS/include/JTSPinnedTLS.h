@@ -15,6 +15,7 @@ void jts_tls_free(JTSPinnedTLS *tls);
 /* Results: 1 success, 0 needs more input/output, -1 terminal failure, -2 clean EOF. */
 int jts_tls_handshake(JTSPinnedTLS *tls);
 int jts_tls_feed(JTSPinnedTLS *tls, const uint8_t *bytes, size_t count);
+size_t jts_tls_pending_outgoing(const JTSPinnedTLS *tls);
 int jts_tls_drain(JTSPinnedTLS *tls, uint8_t *bytes, size_t capacity, size_t *written);
 int jts_tls_read(JTSPinnedTLS *tls, uint8_t *bytes, size_t capacity, size_t *written);
 int jts_tls_write(JTSPinnedTLS *tls, const uint8_t *bytes, size_t count, size_t *written);

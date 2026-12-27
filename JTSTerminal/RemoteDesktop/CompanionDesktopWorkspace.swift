@@ -1,7 +1,9 @@
 #if ENABLE_RDP_2
 import AppKit
 import Combine
+import CoreVideo
 import Foundation
+import QuartzCore
 import SwiftUI
 import JTSCompanionClient
 
@@ -21,7 +23,7 @@ struct CompanionDesktopWorkspace: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Label(status, systemImage: session?.image == nil ? "desktopcomputer.trianglebadge.exclamationmark" : "desktopcomputer")
+                Label(status, systemImage: session?.hasFrame == true ? "desktopcomputer" : "desktopcomputer.trianglebadge.exclamationmark")
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 if let session {
@@ -101,8 +103,12 @@ struct CompanionDesktopWorkspace: View {
                 .padding(.vertical, 8)
             }
             GeometryReader { geometry in
-                if let session, let image = session.image, let observed = session.latest {
-                    CompanionDesktopViewport(image: image, width: observed.width, height: observed.height, fit: fit) { body in
+                if let session, session.hasFrame {
+                    CompanionDesktopViewport(
+                        sink: session.frameSink,
+                        fit: fit,
+                        allowsHoverMove: { session.supportsDirectManualInput }
+                    ) { body in
                         runtime.enqueueManualInput(body, session: session)
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
@@ -154,36 +160,140 @@ struct CompanionDesktopWorkspace: View {
 }
 
 private struct CompanionDesktopViewport: NSViewRepresentable {
-    let image: CGImage
-    let width, height: Int
+    let sink: CompanionDesktopFrameSink
     let fit: Bool
+    let allowsHoverMove: () -> Bool
     let input: ([String: DesktopJSONValue]) -> Void
-    func makeNSView(context: Context) -> CompanionDesktopInputView { CompanionDesktopInputView() }
+
+    func makeNSView(context: Context) -> CompanionDesktopInputView {
+        let view = CompanionDesktopInputView()
+        view.attach(sink: sink)
+        return view
+    }
+
     func updateNSView(_ view: CompanionDesktopInputView, context: Context) {
-        view.image = image; view.remoteSize = CGSize(width: width, height: height); view.fit = fit
-        view.input = input; view.needsDisplay = true
+        view.attach(sink: sink)
+        view.fit = fit
+        view.allowsHoverMove = allowsHoverMove
+        view.input = input
+    }
+
+    static func dismantleNSView(_ view: CompanionDesktopInputView, coordinator: ()) {
+        view.detachSink()
     }
 }
 
 private final class CompanionDesktopInputView: NSView, NSTextInputClient {
-    var image: CGImage?
-    var remoteSize = CGSize.zero
-    var fit = true
+    private weak var attachedSink: CompanionDesktopFrameSink?
+    private let videoLayer = CALayer()
+    private var trackingArea: NSTrackingArea?
+    private var lastHoverSent = ContinuousClock.now - .seconds(1)
+    private var remoteSize = CGSize.zero
+    var fit = true {
+        didSet {
+            if oldValue != fit { updateVideoLayerFrame() }
+        }
+    }
+    var allowsHoverMove: (() -> Bool)?
     var input: (([String: DesktopJSONValue]) -> Void)?
     private var marked = NSAttributedString(string: "")
     private var selection = NSRange(location: 0, length: 0)
+
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureLayers()
+    }
+
+    func detachSink() {
+        attachedSink?.onFrame = nil
+        attachedSink = nil
+    }
+
+    private func configureLayers() {
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        videoLayer.contentsGravity = .resize
+        videoLayer.magnificationFilter = .linear
+        videoLayer.minificationFilter = .trilinear
+        videoLayer.isOpaque = true
+        layer?.addSublayer(videoLayer)
+    }
+
+    func attach(sink: CompanionDesktopFrameSink) {
+        if attachedSink === sink { return }
+        attachedSink?.onFrame = nil
+        attachedSink = sink
+        sink.onFrame = { [weak self] surface, size in
+            self?.present(surface, size: size)
+        }
+        if let surface = sink.latestSurface, sink.remoteSize != .zero {
+            present(surface, size: sink.remoteSize)
+        }
+    }
+
+    private func present(_ surface: CompanionDesktopSurface, size: CGSize) {
+        let sizeChanged = remoteSize != size
+        remoteSize = size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if sizeChanged { videoLayer.frame = imageRect }
+        switch surface {
+        case .pixelBuffer(let pixelBuffer):
+            if let ioSurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() {
+                videoLayer.contents = ioSurface
+            }
+        case .cgImage(let cgImage):
+            videoLayer.contents = cgImage
+        }
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        updateVideoLayerFrame()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func updateVideoLayerFrame() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.frame = imageRect
+        CATransaction.commit()
+    }
+
     private var imageRect: CGRect {
         guard remoteSize.width > 0, remoteSize.height > 0 else { return .zero }
         let scale = fit ? min(bounds.width / remoteSize.width, bounds.height / remoteSize.height) : 1
         let size = CGSize(width: remoteSize.width * scale, height: remoteSize.height * scale)
-        return CGRect(x: (bounds.width-size.width)/2, y: (bounds.height-size.height)/2, width: size.width, height: size.height)
+        return CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
     }
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.setFill(); bounds.fill()
-        guard let image else { return }
-        NSImage(cgImage: image, size: remoteSize).draw(in: imageRect, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+
+    override func mouseMoved(with event: NSEvent) {
+        guard allowsHoverMove?() == true else { return }
+        let now = ContinuousClock.now
+        guard lastHoverSent.duration(to: now) >= .milliseconds(33) else { return }
+        lastHoverSent = now
+        pointer(event, kind: "pointerMove")
     }
     override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self); pointer(event, kind: "pointerButton", button: "left", pressed: true) }
     override func mouseUp(with event: NSEvent) { pointer(event, kind: "pointerButton", button: "left", pressed: false) }

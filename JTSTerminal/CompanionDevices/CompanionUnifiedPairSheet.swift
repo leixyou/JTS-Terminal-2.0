@@ -42,6 +42,7 @@ struct CompanionUnifiedPairSheet: View {
     @State private var invitationText = ""
     @State private var isManualSectionExpanded = false
     @State private var selectedWindowsTargetID: UUID? = nil
+    @State private var boundTargetIDs: Set<UUID> = []
     @State private var macHandedOffNotice: String?
     @State private var directEnrollment = CompanionDirectEnrollmentModel.shared
     @State private var discoveryBrowser = DirectLanDiscoveryBrowser()
@@ -113,6 +114,7 @@ struct CompanionUnifiedPairSheet: View {
         .environment(\.appLanguage, language)
         .onAppear {
             syncDiscoveryLifecycle()
+            Task { boundTargetIDs = await CompanionTargetRouteStore.shared.boundTargetIDs() }
         }
         .onChange(of: mode) { _, _ in
             syncDiscoveryLifecycle()
@@ -467,7 +469,7 @@ struct CompanionUnifiedPairSheet: View {
                             Text(t("Create new Windows profile automatically", "自动新建对应的 Windows 桌面配置"))
                                 .tag(UUID?.none)
                             ForEach(windowsTargets, id: \.targetID) { target in
-                                Text(target.name).tag(Optional(target.targetID))
+                                Text(windowsTargetPickerLabel(target)).tag(Optional(target.targetID))
                             }
                         }
                         .labelsHidden()
@@ -678,7 +680,7 @@ struct CompanionUnifiedPairSheet: View {
                         Text(t("Create new “\(invite.name)” profile automatically", "自动新建“\(invite.name)”Windows 桌面配置"))
                             .tag(UUID?.none)
                         ForEach(windowsTargets, id: \.targetID) { target in
-                            Text(target.name).tag(Optional(target.targetID))
+                            Text(windowsTargetPickerLabel(target)).tag(Optional(target.targetID))
                         }
                     }
                     .labelsHidden()
@@ -769,6 +771,43 @@ struct CompanionUnifiedPairSheet: View {
     }
 
     // MARK: - Pairing Actions
+
+    private func windowsTargetPickerLabel(_ target: RemoteSession) -> String {
+        let folder = target.folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        var tags: [String] = []
+        if !folder.isEmpty { tags.append(folder) }
+        if target.mcpEnabled { tags.append("MCP") }
+        if boundTargetIDs.contains(target.targetID) { tags.append(t("Bound", "已绑定")) }
+        return tags.isEmpty ? target.name : "\(target.name) (\(tags.joined(separator: " · ")))"
+    }
+
+    static func preferredWindowsTarget(in candidates: [RemoteSession],
+                                       selectedTargetID: UUID?,
+                                       boundTargetIDs: Set<UUID>,
+                                       name: String,
+                                       host: String) -> RemoteSession? {
+        let rdpCandidates = candidates.filter { $0.connectionType == .rdp }
+        if let selectedTargetID,
+           let explicit = rdpCandidates.first(where: { $0.targetID == selectedTargetID }) {
+            return explicit
+        }
+        let matching = rdpCandidates.filter {
+            (!host.isEmpty && $0.host.caseInsensitiveCompare(host) == .orderedSame)
+                || $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }
+        guard !matching.isEmpty else { return nil }
+        return matching.max { lhs, rhs in
+            let lhsHost = !host.isEmpty && lhs.host.caseInsensitiveCompare(host) == .orderedSame
+            let rhsHost = !host.isEmpty && rhs.host.caseInsensitiveCompare(host) == .orderedSame
+            if lhsHost != rhsHost { return !lhsHost && rhsHost }
+            let lhsBound = boundTargetIDs.contains(lhs.targetID)
+            let rhsBound = boundTargetIDs.contains(rhs.targetID)
+            if lhsBound != rhsBound { return !lhsBound && rhsBound }
+            if lhs.mcpEnabled != rhs.mcpEnabled { return !lhs.mcpEnabled && rhs.mcpEnabled }
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt < rhs.updatedAt }
+            return lhs.createdAt < rhs.createdAt
+        }
+    }
 
     private func selectedExistingWindowsTarget(fallbackHost: String) -> RemoteSession? {
         guard let selectedWindowsTargetID,

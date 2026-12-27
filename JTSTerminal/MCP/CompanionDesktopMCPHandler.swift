@@ -44,11 +44,56 @@ extension CompanionDesktopRuntime {
                 targetAlias: target.effectiveMCPAlias, actionType: tool.rawValue, capabilities: capabilities, result: .succeeded,
                 resultCode: "OK", controlLeaseExpiresAt: nil, startedAt: started)
             return response
+        } catch let error as CompanionDesktopError {
+            security.auditStore.record(clientID: clientID, clientDisplayIdentity: display, targetID: target.targetID,
+                targetAlias: target.effectiveMCPAlias, actionType: tool.rawValue, capabilities: capabilities, result: .failed,
+                resultCode: safeCode(error), controlLeaseExpiresAt: nil, startedAt: started)
+            throw Self.translateDesktopError(error)
         } catch {
             security.auditStore.record(clientID: clientID, clientDisplayIdentity: display, targetID: target.targetID,
                 targetAlias: target.effectiveMCPAlias, actionType: tool.rawValue, capabilities: capabilities, result: .failed,
                 resultCode: "DESKTOP_OPERATION_FAILED", controlLeaseExpiresAt: nil, startedAt: started)
             throw error
+        }
+    }
+
+    private static func translateDesktopError(_ error: CompanionDesktopError) -> WindowsMCPToolError {
+        switch error {
+        case .staleObservation:
+            return WindowsMCPToolError(
+                code: .stateConflict,
+                message: "Desktop observation expired (older than 10 seconds). Call jts_desktop_observe again before sending raw input.",
+                details: ["desktopCode": "DESKTOP_OBSERVATION_STALE"]
+            )
+        case .sessionChanged:
+            return WindowsMCPToolError(
+                code: .stateConflict,
+                message: "The remote Windows desktop session or generation changed. Re-observe before acting.",
+                details: ["desktopCode": "DESKTOP_SESSION_CHANGED"]
+            )
+        case .busy:
+            return WindowsMCPToolError(
+                code: .runtimeFailure,
+                message: "Another desktop operation is currently in progress. Retry shortly.",
+                details: ["desktopCode": "DESKTOP_BUSY"]
+            )
+        case .disconnected:
+            return WindowsMCPToolError(
+                code: .runtimeFailure,
+                message: "Companion desktop connection is temporarily disconnected or reconnecting.",
+                details: ["desktopCode": "DESKTOP_CONNECTION_UNAVAILABLE"]
+            )
+        case .remote(let code):
+            let conflictCodes: Set<String> = ["DESKTOP_OBSERVATION_STALE", "DESKTOP_SESSION_CHANGED", "DESKTOP_FRAME_SESSION_CHANGED"]
+            return WindowsMCPToolError(
+                code: conflictCodes.contains(code) ? .stateConflict : .runtimeFailure,
+                message: "Companion desktop returned \(code).",
+                details: ["desktopCode": code]
+            )
+        case .invalidRequest:
+            return WindowsMCPToolError(code: .invalidArgument, message: "Invalid Companion desktop request.", details: ["desktopCode": "DESKTOP_REQUEST_INVALID"])
+        case .invalidFrame:
+            return WindowsMCPToolError(code: .runtimeFailure, message: "Companion desktop received an invalid frame.", details: ["desktopCode": "DESKTOP_FRAME_INVALID"])
         }
     }
 
@@ -69,7 +114,7 @@ extension CompanionDesktopRuntime {
             return WindowsMCPToolResponse(structuredContent: metadata(session))
         case .desktopObserve:
             let deadline = Date().addingTimeInterval(15)
-            session.pollingPaused = true; defer { session.pollingPaused = false }
+            session.beginPollingPause(); defer { session.endPollingPause() }
             while session.busy {
                 guard Date() < deadline else { throw failure("DESKTOP_BUSY") }
                 try await Task.sleep(for: .milliseconds(10)); try authorize()

@@ -105,13 +105,86 @@ final class DesktopClientTests: XCTestCase {
         let status = Task { try await client.request("status") }
         try await reply(transport, writeIndex: 1, generation: generation)
         _ = try await status.value
-        let count = transport.requests.count
+        try await waitForRequests(transport, count: 5)
+        let writeCountBefore = transport.requests.filter { $0.operation == .writeLane }.count
         do {
             _ = try await client.request("action", body: ["kind": .string("click")],
                 expectedGeneration: UUID(), expectedSessionId: 1)
             XCTFail("Wrong generation succeeded")
         } catch { XCTAssertEqual(error as? CompanionDesktopError, .sessionChanged) }
-        XCTAssertEqual(transport.requests.count, count)
+        XCTAssertEqual(transport.requests.filter { $0.operation == .writeLane }.count, writeCountBefore)
+        await client.close()
+    }
+
+    func testCoalescedFrameReadsInSingleIPCRoundTripAndExcludesIdleWaitFromDeliveryMetrics() async throws {
+        let transport = MockTransport(); transport.hold([.readLane])
+        let client = CompanionDesktopClient(lane: CompanionLaneClient(transportFactory: { transport }))
+        let received = DesktopTestEvents(), generation = UUID()
+        await client.setEventHandler { frame in await received.append(frame) }
+        try await client.open(configuration: testConfiguration(), grantID: UUID())
+        // Wait 250ms idle before sending the frame — must NOT inflate deliveryMetrics above 150ms.
+        try await Task.sleep(nanoseconds: 250_000_000)
+        try await waitForRequests(transport, count: 2)
+        let frame = CompanionDesktopEnvelope(kind: "frame", id: nil, operation: nil, generation: generation,
+            sessionId: 1, body: [:], payloadBase64: Data(repeating: 0xAB, count: 128).base64EncodedString())
+        let coalesced = try CompanionDesktopWire.encode(frame)
+        let readIndex = try XCTUnwrap(transport.requests.firstIndex(where: { $0.operation == .readLane }))
+        let payload = try CompanionIPCCodec.encodePayload(CompanionIPCLaneBytes(coalesced))
+        transport.deliver(.success(try transport.success(at: readIndex, payload: payload)), at: readIndex)
+        for _ in 0..<200 {
+            if await received.count == 1 { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let count = await received.count
+        XCTAssertEqual(count, 1)
+        let measured = await client.deliveryMetrics()
+        let metrics = try XCTUnwrap(measured)
+        XCTAssertLessThan(metrics.milliseconds, 150)
+        XCTAssertEqual(metrics.bytes, coalesced.count - 4)
+        await client.close()
+    }
+
+    func testSyntheticBrokerErrorWithZeroGenerationDoesNotRetireLiveSessionGeneration() async throws {
+        let transport = MockTransport(); transport.hold([.readLane])
+        let client = CompanionDesktopClient(lane: CompanionLaneClient(transportFactory: { transport }))
+        let liveGeneration = UUID()
+        let zeroGeneration = UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))
+        try await client.open(configuration: testConfiguration(), grantID: UUID())
+        let status = Task { try await client.request("status") }
+        try await reply(transport, writeIndex: 1, generation: liveGeneration)
+        _ = try await status.value
+
+        let unsupported = Task {
+            try await client.request("manualInput", body: [:], expectedGeneration: liveGeneration, expectedSessionId: 1)
+        }
+        try await waitForRequests(transport, count: 6)
+        let writeReq = try XCTUnwrap(transport.requests.last(where: { $0.operation == .writeLane }))
+        let writePayload = try CompanionIPCCodec.decodePayload(writeReq.payload, as: CompanionIPCLaneWrite.self)
+        let decodedReq = try CompanionDesktopWire.decode(writePayload.data.subdata(in: 4..<writePayload.data.count))
+        try await deliver(CompanionDesktopEnvelope(
+            kind: "response", id: decodedReq.id, operation: "manualInput",
+            generation: zeroGeneration, sessionId: 1,
+            body: ["status": .string("unavailable"), "errorCode": .string("DESKTOP_OPERATION_UNAVAILABLE")]
+        ), transport: transport, sequence: 3)
+        do {
+            _ = try await unsupported.value
+            XCTFail("Expected remote DESKTOP_OPERATION_UNAVAILABLE")
+        } catch {
+            XCTAssertEqual(error as? CompanionDesktopError, .remote("DESKTOP_OPERATION_UNAVAILABLE"))
+        }
+
+        // Subsequent request using the original liveGeneration must still succeed (not retired!).
+        let next = Task { try await client.request("status") }
+        try await waitForRequests(transport, count: 9)
+        let nextWrite = try XCTUnwrap(transport.requests.last(where: { $0.operation == .writeLane }))
+        let nextPayload = try CompanionIPCCodec.decodePayload(nextWrite.payload, as: CompanionIPCLaneWrite.self)
+        let nextDecoded = try CompanionDesktopWire.decode(nextPayload.data.subdata(in: 4..<nextPayload.data.count))
+        try await deliver(CompanionDesktopEnvelope(
+            kind: "response", id: nextDecoded.id, operation: "status",
+            generation: liveGeneration, sessionId: 1, body: ["status": .string("ready")]
+        ), transport: transport, sequence: 5)
+        let nextReply = try await next.value
+        XCTAssertEqual(nextReply.generation, liveGeneration)
         await client.close()
     }
 

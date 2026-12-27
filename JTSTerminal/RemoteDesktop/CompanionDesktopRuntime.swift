@@ -13,6 +13,8 @@ final class CompanionDesktopSession {
     let client = CompanionDesktopClient()
     let userClient = CompanionDesktopClient()
     let decoder = CompanionDesktopFrameDecoder()
+    let streamDecoder = CompanionDesktopStreamDecoder()
+    let frameSink = CompanionDesktopFrameSink()
     var generation = UUID()
     var windowsSessionID = 0
     var revision: UInt64 = 1
@@ -20,13 +22,20 @@ final class CompanionDesktopSession {
     var remoteState: [String: DesktopJSONValue] = [:]
     var latest: CompanionDesktopObservation?
     var image: CGImage?
+    var hasFrame: Bool { image != nil || frameSink.latestSurface != nil }
+    var supportsDirectManualInput: Bool {
+        remoteState["capabilities"]?.objectValue?["manualInput"]?.boolValue == true
+    }
     var observations: [String: CompanionDesktopObservation] = [:]
     var uiaObservations: [String: (id: String, generation: UUID, expiresAt: Date)] = [:]
     var polling: Task<Void, Never>?
     var busy = false
     var userBusy = false
     var userGeneration: UUID?
-    var pollingPaused = false
+    private var pollingPauseCount = 0
+    var pollingPaused: Bool { pollingPauseCount > 0 }
+    func beginPollingPause() { pollingPauseCount += 1 }
+    func endPollingPause() { pollingPauseCount = max(0, pollingPauseCount - 1) }
     var streaming = false
     var availableWindowsSessions: [[String: DesktopJSONValue]] = []
     var errorCode: String?
@@ -35,23 +44,38 @@ final class CompanionDesktopSession {
     var manualTask: Task<Void, Never>?
     init(target: RemoteSession, binding: CompanionTargetRouteBinding) { self.target = target; self.binding = binding }
     @discardableResult func accept(_ value: CompanionDesktopEnvelope) -> Bool {
-        guard !retiredGenerations.contains(value.generation) else { return false }
+        acceptWithChangeFlag(value).accepted
+    }
+    func acceptWithChangeFlag(_ value: CompanionDesktopEnvelope) -> (accepted: Bool, stateChanged: Bool) {
+        guard !retiredGenerations.contains(value.generation) else { return (false, false) }
+        var changed = false
         if generation != value.generation || windowsSessionID != value.sessionId {
             retiredGenerations.append(generation)
             if retiredGenerations.count > 64 { retiredGenerations.removeFirst() }
             generation = value.generation; windowsSessionID = value.sessionId; revision += 1
-            observations.removeAll(); uiaObservations.removeAll(); latest = nil; image = nil; decoder.reset()
+            observations.removeAll(); uiaObservations.removeAll(); latest = nil; image = nil
+            decoder.reset(); frameSink.clear()
+            let backgroundDecoder = streamDecoder
+            Task { await backgroundDecoder.reset() }
             userGeneration = nil
             manualInputs.removeAll()
+            changed = true
         }
         if let state = value.body["state"]?.objectValue {
+            let previousStatus = status
+            let previousError = errorCode
+            let previousMonitors = remoteState["monitors"]
             remoteState = state; status = state["status"]?.stringValue ?? "unavailable"
             if ["unavailable", "awaitingFrame"].contains(status) {
-                image = nil; latest = nil; observations.removeAll(); uiaObservations.removeAll()
+                if hasFrame { changed = true }
+                image = nil; latest = nil; frameSink.clear(); observations.removeAll(); uiaObservations.removeAll()
             }
             errorCode = state["errorCode"]?.stringValue
+            if previousStatus != status || previousError != errorCode || previousMonitors != state["monitors"] {
+                changed = true
+            }
         }
-        return true
+        return (true, changed)
     }
 }
 
@@ -158,14 +182,27 @@ final class CompanionDesktopRuntime: ObservableObject {
         }
     }
 
-    func observe(_ session: CompanionDesktopSession, retainObservation: Bool = true) async throws -> CompanionDesktopObservation {
+    func observe(_ session: CompanionDesktopSession, retainObservation: Bool = true,
+                 decodeForViewport: Bool = true) async throws -> CompanionDesktopObservation {
         guard !session.busy else { throw failure("DESKTOP_BUSY") }
         session.busy = true; defer { session.busy = false }
         let value = try await session.client.request("observe", body: ["retainObservation": .bool(retainObservation)])
-        guard session.accept(value) else { throw CompanionDesktopError.sessionChanged }
+        let outcome = session.acceptWithChangeFlag(value)
+        guard outcome.accepted else { throw CompanionDesktopError.sessionChanged }
         let observation = try CompanionDesktopObservation(value)
-        session.image = try session.decoder.decode(observation); session.latest = observation
-        session.errorCode = nil; objectWillChange.send(); return observation
+        if decodeForViewport {
+            let hadFrame = session.hasFrame
+            let hadError = session.errorCode != nil
+            let decoded = try await session.streamDecoder.decode(observation)
+            if case .cgImage(let cg) = decoded { session.image = cg }
+            session.frameSink.deliver(decoded, width: observation.width, height: observation.height)
+            session.latest = observation
+            session.errorCode = nil
+            if !hadFrame || outcome.stateChanged || hadError { objectWillChange.send() }
+        } else if outcome.stateChanged {
+            objectWillChange.send()
+        }
+        return observation
     }
     func refreshSessions(_ session: CompanionDesktopSession) async {
         do {
@@ -185,8 +222,8 @@ final class CompanionDesktopRuntime: ObservableObject {
     }
     func request(_ operation: String, session: CompanionDesktopSession, body: [String: DesktopJSONValue]) async throws -> CompanionDesktopEnvelope {
         if operation.hasPrefix("user.") { return try await userRequest(operation, session: session, body: body) }
-        session.pollingPaused = true
-        defer { session.pollingPaused = false }
+        session.beginPollingPause()
+        defer { session.endPollingPause() }
         let deadline = Date().addingTimeInterval(15)
         while session.busy {
             guard Date() < deadline else { throw failure("DESKTOP_BUSY") }
@@ -195,8 +232,10 @@ final class CompanionDesktopRuntime: ObservableObject {
         session.busy = true; defer { session.busy = false }
         let value = try await session.client.request(operation, body: body,
             expectedGeneration: session.generation, expectedSessionId: session.windowsSessionID)
-        guard session.accept(value) else { throw CompanionDesktopError.sessionChanged }
-        objectWillChange.send(); return value
+        let outcome = session.acceptWithChangeFlag(value)
+        guard outcome.accepted else { throw CompanionDesktopError.sessionChanged }
+        if outcome.stateChanged { objectWillChange.send() }
+        return value
     }
     func close(targetID: UUID) async {
         openings.cancel(targetID)
@@ -204,8 +243,11 @@ final class CompanionDesktopRuntime: ObservableObject {
         session.polling?.cancel(); session.polling = nil
         session.manualTask?.cancel(); session.manualTask = nil; session.manualInputs.removeAll()
         await session.client.close(); await session.userClient.close()
+        await session.streamDecoder.reset()
         session.userGeneration = nil; session.observations.removeAll(); session.uiaObservations.removeAll(); session.latest = nil
-        session.image = nil; session.decoder.reset(); session.status = "disconnected"
+        session.image = nil; session.frameSink.clear(); session.decoder.reset()
+        session.status = "disconnected"
+        objectWillChange.send()
     }
     private func startPolling(_ session: CompanionDesktopSession) {
         guard session.polling == nil else { return }
@@ -214,11 +256,13 @@ final class CompanionDesktopRuntime: ObservableObject {
                 do {
                     if !session.busy && !session.pollingPaused {
                         if session.streaming {
-                            _ = try await self.request("status", session: session, body: [:])
                             if let delivery = await session.client.deliveryMetrics() {
+                                // streamFeedback reply already returns full desktop state and refreshes Windows keepalive.
                                 _ = try await self.request("streamFeedback", session: session, body: [
                                     "deliveryLatencyMs": .integer(Int64(delivery.milliseconds)),
                                     "deliveredBytes": .integer(Int64(delivery.bytes))])
+                            } else {
+                                _ = try await self.request("status", session: session, body: [:])
                             }
                         } else { _ = try await self.observe(session, retainObservation: false) }
                     }
@@ -228,13 +272,13 @@ final class CompanionDesktopRuntime: ObservableObject {
                     session.errorCode = self.safeCode(error)
                     session.status = "connecting"
                     session.remoteState["status"] = .string("connecting")
-                    session.image = nil; session.latest = nil; session.observations.removeAll()
+                    session.image = nil; session.latest = nil; session.frameSink.clear(); session.observations.removeAll()
                     session.uiaObservations.removeAll()
                     self.objectWillChange.send()
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                     if self.needsReconnect(error) {
                         do { try await self.reconnect(session) }
-                        catch { session.errorCode = self.safeCode(error) }
+                        catch { session.errorCode = self.safeCode(error); self.objectWillChange.send() }
                     }
                 }
             }
@@ -247,10 +291,13 @@ final class CompanionDesktopRuntime: ObservableObject {
               let grant = current.desktopGrantID, (current.desktopGrantExpiresAt ?? .distantPast) > Date() else {
             throw failure("DESKTOP_RECONNECT_BINDING_CHANGED")
         }
+        session.busy = true
+        defer { session.busy = false }
         session.status = "connecting"; session.generation = UUID(); session.revision += 1
         await session.userClient.close(); session.userGeneration = nil
         session.streaming = false
-        session.observations.removeAll(); session.uiaObservations.removeAll(); session.decoder.reset()
+        session.observations.removeAll(); session.uiaObservations.removeAll()
+        session.frameSink.clear(); session.decoder.reset(); await session.streamDecoder.reset()
         let configuration = try await devices.relayConfiguration(deviceID: current.deviceID, grantID: current.grantID)
         try Task.checkCancellation()
         try await session.client.open(configuration: configuration, grantID: grant)

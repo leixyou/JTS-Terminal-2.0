@@ -1811,7 +1811,7 @@ final class TerminalMCPBridgeServer: ObservableObject {
                         "state": "disconnected", "ready": false]
                     if let active = CompanionDesktopRuntime.shared.sessions[target.targetID] {
                         desktop.merge(CompanionDesktopRuntime.shared.metadata(active)) { _, new in new }
-                        desktop["ready"] = active.image != nil && active.status != "unavailable"
+                        desktop["ready"] = active.hasFrame && active.status != "unavailable"
                     }
                     route["desktop"] = desktop
                 }

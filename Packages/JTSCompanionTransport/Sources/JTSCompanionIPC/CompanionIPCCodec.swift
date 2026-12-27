@@ -11,8 +11,7 @@ public enum CompanionIPCCodec {
     }
     public static func decodeRequest(_ data: Data) throws -> CompanionIPCRequest {
         do {
-            try StrictCompanionJSON.validate(data, requiredKeys: requestKeys)
-            try canonicalData(data, keys: ["payload"])
+            try StrictCompanionJSON.validate(data, requiredKeys: requestKeys, canonicalBase64Keys: ["payload"])
             let value = try JSONDecoder().decode(CompanionIPCRequest.self, from: data)
             try validate(value); return value
         } catch let error as CompanionIPCError { throw error }
@@ -25,8 +24,8 @@ public enum CompanionIPCCodec {
     }
     public static func decodeReply(_ data: Data) throws -> CompanionIPCReply {
         do {
-            try StrictCompanionJSON.validate(data, requiredKeys: replyKeys)
-            try canonicalData(data, keys: ["payload"], nullable: ["payload"])
+            try StrictCompanionJSON.validate(data, requiredKeys: replyKeys,
+                                             canonicalBase64Keys: ["payload"], nullableBase64Keys: ["payload"])
             let value = try JSONDecoder().decode(CompanionIPCReply.self, from: data)
             try validate(value); return value
         } catch let error as CompanionIPCError { throw error }
@@ -35,14 +34,17 @@ public enum CompanionIPCCodec {
     public static func encodePayload<T: CompanionIPCPayload>(_ value: T) throws -> Data {
         do {
             try value.validate(); let bytes = try encode(value)
-            try StrictCompanionJSON.validate(bytes, requiredKeys: T.requiredKeys, maximumBytes: CompanionIPCLimits.payloadBytes)
-            try canonicalData(bytes, keys: T.dataKeys); return bytes
+            try StrictCompanionJSON.validate(bytes, requiredKeys: T.requiredKeys,
+                                             maximumBytes: CompanionIPCLimits.payloadBytes,
+                                             canonicalBase64Keys: T.dataKeys)
+            return bytes
         } catch { throw CompanionIPCError.invalidPayload }
     }
     public static func decodePayload<T: CompanionIPCPayload>(_ bytes: Data, as type: T.Type = T.self) throws -> T {
         do {
-            try StrictCompanionJSON.validate(bytes, requiredKeys: T.requiredKeys, maximumBytes: CompanionIPCLimits.payloadBytes)
-            try canonicalData(bytes, keys: T.dataKeys)
+            try StrictCompanionJSON.validate(bytes, requiredKeys: T.requiredKeys,
+                                             maximumBytes: CompanionIPCLimits.payloadBytes,
+                                             canonicalBase64Keys: T.dataKeys)
             let result = try JSONDecoder().decode(type, from: bytes); try result.validate(); return result
         } catch { throw CompanionIPCError.invalidPayload }
     }
@@ -71,13 +73,4 @@ public enum CompanionIPCCodec {
         }
     }
     private static func nonzero(_ id: UUID) -> Bool { id.uuidString != "00000000-0000-0000-0000-000000000000" }
-    private static func canonicalData(_ data: Data, keys: Set<String>, nullable: Set<String> = []) throws {
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CompanionIPCError.invalidFrame }
-        for key in keys {
-            if nullable.contains(key), object[key] is NSNull { continue }
-            guard let text = object[key] as? String, let bytes = Data(base64Encoded: text), bytes.base64EncodedString() == text else {
-                throw CompanionIPCError.invalidFrame
-            }
-        }
-    }
 }

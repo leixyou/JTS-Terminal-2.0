@@ -321,6 +321,7 @@ struct WorkspaceSegmentedControl<Option: Identifiable & Hashable>: View {
 /// Subtle outlined top-bar / pane action button matching the Nano Banana concepts.
 struct ObsidianButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
     enum Tone {
         case neutral
         case humanAccent
@@ -333,29 +334,37 @@ struct ObsidianButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = WorkspacePalette(colorScheme: colorScheme)
+        let pressed = isEnabled && configuration.isPressed
         let (fill, border, fg): (Color, Color, Color) = {
+            if !isEnabled {
+                return (
+                    palette.buttonSurface.opacity(0.45),
+                    palette.hairline.opacity(0.7),
+                    palette.mutedText
+                )
+            }
             switch tone {
             case .neutral:
                 return (
-                    configuration.isPressed ? palette.buttonHoverSurface : palette.buttonSurface,
+                    pressed ? palette.buttonHoverSurface : palette.buttonSurface,
                     palette.subtleBorder,
                     palette.primaryText
                 )
             case .humanAccent:
                 return (
-                    palette.humanPillFill.opacity(configuration.isPressed ? 0.85 : 1),
+                    palette.humanPillFill.opacity(pressed ? 0.85 : 1),
                     palette.humanPillBorder,
                     palette.humanAccent
                 )
             case .aiAccent:
                 return (
-                    palette.aiPillFill.opacity(configuration.isPressed ? 0.85 : 1),
+                    palette.aiPillFill.opacity(pressed ? 0.85 : 1),
                     palette.aiPillBorder,
                     palette.aiAccent
                 )
             case .danger:
                 return (
-                    palette.rosePillFill.opacity(configuration.isPressed ? 0.85 : 1),
+                    palette.rosePillFill.opacity(pressed ? 0.85 : 1),
                     palette.rosePillBorder,
                     palette.rose
                 )
@@ -375,6 +384,7 @@ struct ObsidianButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(border, lineWidth: 1)
             )
+            .opacity(isEnabled ? 1.0 : 0.6)
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 }

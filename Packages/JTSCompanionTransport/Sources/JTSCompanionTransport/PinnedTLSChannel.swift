@@ -151,7 +151,7 @@ actor PinnedTLSChannel: CompanionSecureChannel {
             try Task.checkCancellation()
             guard phase != .closed else { throw CompanionTransportError.connectionClosed }
             let bytes = try engine.read(maximumBytes: maximumBytes)
-            try await flush()
+            if engine.pendingOutgoingCount > 0 { try await flush() }
             if let bytes, !bytes.isEmpty { return bytes }
             try await feed()
         }
@@ -164,6 +164,7 @@ actor PinnedTLSChannel: CompanionSecureChannel {
     }
 
     private func flush() async throws {
+        guard engine.pendingOutgoingCount > 0 else { return }
         if outputLocked {
             await withCheckedContinuation { outputWaiters.append($0) }
         } else { outputLocked = true }

@@ -57,10 +57,13 @@ enum CompanionWorkspaceLauncher {
             resolvedSession = selected
         } else if let alreadyBound = windowsSessions.first(where: { boundTargetIDs.contains($0.targetID) }) {
             resolvedSession = alreadyBound
-        } else if let matched = windowsSessions.first(where: { session in
-            (!effectiveHost.isEmpty && session.host.caseInsensitiveCompare(effectiveHost) == .orderedSame)
-                || session.name.caseInsensitiveCompare(device.name) == .orderedSame
-        }) {
+        } else if let matched = CompanionUnifiedPairSheet.preferredWindowsTarget(
+            in: windowsSessions,
+            selectedTargetID: nil,
+            boundTargetIDs: boundTargetIDs,
+            name: device.name,
+            host: effectiveHost
+        ) {
             resolvedSession = matched
         } else {
             let hostToUse = effectiveHost.isEmpty ? device.name : effectiveHost

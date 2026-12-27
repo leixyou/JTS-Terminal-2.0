@@ -137,15 +137,37 @@ struct CompanionJobsView: View {
 
     @ViewBuilder private func details(_ job: CompanionDeviceJob) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Text("\(t("Grant", "授权")): \(job.metadata.grantID.uuidString.lowercased().prefix(8))…")
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(job.metadata.grantID.uuidString.lowercased(), forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.secondaryText)
+                }
+                .buttonStyle(.plain)
+                .help(t("Copy full grant ID", "复制完整授权 ID"))
                 Text("· \(t("Deadline", "截止")): \(job.metadata.deadline.formatted(date: .omitted, time: .shortened))")
+                if job.isPastDeadline && !job.isTerminal {
+                    ObsidianStatusPill(text: t("Past Deadline", "已过截止时间"), tone: .amber)
+                }
             }
             .font(.system(size: 11, design: .monospaced))
             .foregroundStyle(palette.mutedText)
 
-            if let error = job.errorCode { Text(error).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.rose) }
-            if let code = job.receipt?.resultCode { Text(code).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.secondaryText).textSelection(.enabled) }
+            if let error = job.errorCode {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(error).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.rose)
+                    if let hint = jobErrorHint(error) {
+                        Text(hint).font(.system(size: 11)).foregroundStyle(palette.secondaryText)
+                    }
+                }
+            }
+            if let code = job.receipt?.resultCode {
+                Text(code).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.secondaryText).textSelection(.enabled)
+            }
             if !route.hasRoute || route.verifiedGrant != job.metadata.grantID {
                 HStack(spacing: 8) {
                     Text(t("Control channel disconnected or grant unverified.",
@@ -183,13 +205,16 @@ struct CompanionJobsView: View {
                     Button(t("Clear", "清除")) { job.output = Data() }
                         .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                 }
-                if job.isTerminal {
+                if job.canRemoveLocalRecord {
                     Spacer()
                     Button(t("Remove Record", "移除记录")) {
                         Task { await model.forgetFinishedJob(job.id, deviceID: route.deviceID) }
                     }
                     .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
                     .disabled(route.busy)
+                    .help(t("Removes only the local task record on this Mac; does not send a cancellation to Windows.",
+                            "仅移除本机保存的历史任务记录，不会向 Windows 发送取消指令。"))
+                    .accessibilityIdentifier("companion-job-remove-record")
                 }
             }
             if !job.output.isEmpty {
@@ -204,6 +229,18 @@ struct CompanionJobsView: View {
                     .frame(minHeight: 72, maxHeight: 200)
                 }
             }
+        }
+    }
+
+    private func jobErrorHint(_ code: String) -> String? {
+        switch code {
+        case "JOB_NOT_FOUND":
+            return t("Windows no longer has a record of this task (it may have expired or the service restarted). You can safely remove the local record.",
+                     "Windows 端已无此任务记录（可能已过期或服务已重启），可直接移除本地记录。")
+        case "JOB_DATA_EXPIRED":
+            return t("Captured output on Windows has expired.", "Windows 端缓存的任务输出已过期。")
+        default:
+            return nil
         }
     }
 

@@ -28,7 +28,7 @@ final class RelayStationsModel {
     var defaultOrigin: String? { stations.first { $0.id == defaultStationID }?.relayURL }
 
     func affectedDevices(origin: String) -> [CompanionSavedDevice] {
-        devices.filter { $0.revokedAt == nil && $0.relayURL == origin }
+        devices.filter { $0.revokedAt == nil && $0.hasRelay && $0.relayURL == origin }
     }
 
     func refresh() async {

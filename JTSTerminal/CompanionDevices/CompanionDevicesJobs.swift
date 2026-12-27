@@ -1,5 +1,6 @@
 #if ENABLE_RDP_2
 import Foundation
+import JTSCompanionClient
 import JTSCompanionDevices
 import JTSCompanionIPC
 
@@ -62,7 +63,7 @@ extension CompanionDevicesModel {
 
     func forgetFinishedJob(_ id: UUID, deviceID: UUID) async {
         guard let route = routes[deviceID], let job = route.jobs.first(where: { $0.id == id }),
-              job.isTerminal, let journal, let token = route.begin() else { return }
+              job.canRemoveLocalRecord, let journal, let token = route.begin() else { return }
         defer { route.finish(token) }
         do {
             try await journal.remove(id)
@@ -70,6 +71,17 @@ extension CompanionDevicesModel {
             route.jobs.removeAll { $0.id == id }
         } catch { if route.generation == token { route.errorCode = "JOB_JOURNAL_UNAVAILABLE" } }
     }
+
+    private static let nonGrantJobRemoteCodes: Set<String> = [
+        "JOB_NOT_FOUND",
+        "JOB_DATA_EXPIRED",
+        "JOB_OWNER_OFFLINE",
+        "JOB_QUEUE_FULL",
+        "JOB_RECEIPT_CAPACITY",
+        "JOB_REQUEST_INVALID",
+        "JOB_PAYLOAD_INVALID",
+        "JOB_IDEMPOTENCY_CONFLICT",
+    ]
 
     private enum JobAction: String { case refresh = "job.get", cancel = "job.cancel", output = "job.output" }
     private func performJob(_ id: UUID, deviceID: UUID?, action: JobAction) async {
@@ -100,6 +112,14 @@ extension CompanionDevicesModel {
             }
         } catch {
             guard route.generation == token else { return }
+            if let clientError = error as? CompanionClientError,
+               case .remote(let code) = clientError,
+               Self.nonGrantJobRemoteCodes.contains(code) {
+                // Job-scoped remote errors (e.g. JOB_NOT_FOUND, JOB_DATA_EXPIRED) do not
+                // invalidate the control grant for other tasks on this verified session.
+                job.errorCode = code
+                return
+            }
             job.errorCode = action == .cancel ? "JOB_CANCELLATION_NOT_CONFIRMED" : "JOB_OBSERVATION_NOT_CONFIRMED"
             jobFailure(error, route: route, token: token)
         }

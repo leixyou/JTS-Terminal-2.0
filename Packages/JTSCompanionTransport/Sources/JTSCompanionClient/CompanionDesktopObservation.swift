@@ -27,8 +27,21 @@ public struct CompanionDesktopObservation: Equatable, Sendable {
         guard self.generation == generation, self.sessionID == sessionID else { throw CompanionDesktopError.sessionChanged }
         guard (0...10).contains(now.timeIntervalSince(receivedAt)) else { throw CompanionDesktopError.staleObservation }
     }
+    private static let dateLock = NSLock()
+    private static let fractionalISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let wholeISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
     private static func parseDate(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+        dateLock.lock()
+        defer { dateLock.unlock() }
+        return fractionalISOFormatter.date(from: value) ?? wholeISOFormatter.date(from: value)
     }
 }

@@ -37,6 +37,12 @@ final class CompanionDeviceJob: Identifiable {
         guard let state = receipt?.state else { return false }
         return [.succeeded, .failed, .cancelled, .expired, .interrupted].contains(state)
     }
+    var isPastDeadline: Bool { Date() > metadata.deadline }
+    /// Local metadata records may be removed once Windows confirmed a terminal state,
+    /// reported the job no longer exists, or the job's hard deadline has already elapsed.
+    var canRemoveLocalRecord: Bool {
+        isTerminal || isPastDeadline || errorCode == "JOB_NOT_FOUND"
+    }
     init(metadata: CompanionJobMetadata) { self.metadata = metadata }
     func accept(_ receipt: CompanionJobReceipt) throws {
         try receipt.validate()

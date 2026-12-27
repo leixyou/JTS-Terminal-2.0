@@ -1,5 +1,6 @@
 #if ENABLE_RDP_2
 import AppKit
+import CoreVideo
 import CryptoKit
 import Foundation
 import JTSCompanionClient
@@ -560,6 +561,150 @@ struct CompanionDirectLANTests {
         #expect(restartedDevices.routes[savedDevice.id]?.verifiedGrant == historicalGrantID)
     }
 
+    @Test func jobNotFoundPreservesVerifiedGrantAndAllowsLocalRemovalWhileGrantRejectionClearsGrant() async throws {
+        let persistence = DirectMemoryPersistence()
+        let journalPersistence = DirectMemoryPersistence()
+        let registry = CompanionDeviceRegistry(persistence: persistence)
+        _ = try await registry.initialize()
+        let peerSPKI = P256.Signing.PrivateKey().publicKey.derRepresentation
+        let peerID = try CompanionDeviceRegistry.peerDeviceID(forSPKI: peerSPKI)
+        let device = try await registry.addDirectDevice(
+            name: "LAN Windows",
+            directHost: "192.168.10.20",
+            directPort: 49872,
+            peerSPKI: peerSPKI,
+            verifiedPeerDeviceID: peerID
+        )
+        let grantID = UUID()
+        let expiredJob = CompanionJobMetadata(
+            id: UUID(),
+            deviceID: device.id,
+            grantID: grantID,
+            createdAt: Date().addingTimeInterval(-3600),
+            deadline: Date().addingTimeInterval(-3000),
+            allowDisconnected: false
+        )
+        let journal = CompanionJobJournal(persistence: journalPersistence)
+        try await journal.append(expiredJob)
+
+        let probe = DirectRouteProbe()
+        let model = CompanionDevicesModel(registry: registry, journal: journal, makeConnection: { probe })
+        await model.refresh()
+        model.select(device.id)
+        await model.connect()
+        await model.checkGrant(grantID.uuidString)
+        #expect(model.verifiedGrant == grantID)
+
+        // Job-scoped JOB_NOT_FOUND must NOT wipe the verified control grant, and must allow removing local record.
+        await probe.setNextJobError("JOB_NOT_FOUND")
+        await model.refreshJob(expiredJob.id, deviceID: device.id)
+        let job = try #require(model.selectedRoute?.jobs.first { $0.id == expiredJob.id })
+        #expect(job.errorCode == "JOB_NOT_FOUND")
+        #expect(model.verifiedGrant == grantID)
+        #expect(job.isPastDeadline)
+        #expect(job.canRemoveLocalRecord)
+
+        // Grant rejection MUST still fail closed and clear verifiedGrant.
+        await probe.setNextJobError("JOB_GRANT_REJECTED")
+        await model.cancelJob(expiredJob.id, deviceID: device.id)
+        #expect(model.verifiedGrant == nil)
+
+        // Past-deadline / JOB_NOT_FOUND local record can still be removed without inventing remote cancellation.
+        await model.forgetFinishedJob(expiredJob.id, deviceID: device.id)
+        #expect(model.selectedRoute?.jobs.isEmpty == true)
+    }
+
+    @Test func duplicateProfileMatchingPrefersBoundAndMCPEnabledWindowsProfiles() throws {
+        let olderDisabled = RemoteSession(name: "192.168.10.20", host: "192.168.10.20", username: "operator", port: 3389, connectionType: .rdp)
+        olderDisabled.mcpEnabled = false
+        olderDisabled.createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        olderDisabled.updatedAt = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let newerEnabled = RemoteSession(name: "192.168.10.20", host: "192.168.10.20", username: "operator", port: 3389, connectionType: .rdp)
+        newerEnabled.mcpEnabled = true
+        newerEnabled.createdAt = Date(timeIntervalSince1970: 1_700_100_000)
+        newerEnabled.updatedAt = Date(timeIntervalSince1970: 1_700_100_000)
+
+        // When unbound, prefer the MCP-enabled duplicate over an older disabled duplicate.
+        let pickedForPair = CompanionUnifiedPairSheet.preferredWindowsTarget(
+            in: [olderDisabled, newerEnabled],
+            selectedTargetID: nil,
+            boundTargetIDs: [],
+            name: "WORKSTATION-WIN",
+            host: "192.168.10.20"
+        )
+        #expect(pickedForPair?.targetID == newerEnabled.targetID)
+
+        // When one profile is already explicitly bound, preserve that bound profile.
+        let pickedBound = CompanionUnifiedPairSheet.preferredWindowsTarget(
+            in: [olderDisabled, newerEnabled],
+            selectedTargetID: nil,
+            boundTargetIDs: [olderDisabled.targetID],
+            name: "WORKSTATION-WIN",
+            host: "192.168.10.20"
+        )
+        #expect(pickedBound?.targetID == olderDisabled.targetID)
+
+        let peerSPKI = P256.Signing.PrivateKey().publicKey.derRepresentation
+        let peerID = try CompanionDeviceRegistry.peerDeviceID(forSPKI: peerSPKI)
+        let saved = CompanionSavedDevice(
+            id: UUID(),
+            name: "WORKSTATION-WIN",
+            relayURL: "",
+            peerDeviceID: peerID,
+            peerSPKI: peerSPKI,
+            allowWindows10TLS12: false,
+            confirmedAt: Date(),
+            revokedAt: nil,
+            directEndpoint: "direct://192.168.10.20:49872",
+            transportPreference: .direct
+        )
+        // CompanionDevicesView prefers exact bound targetID first, else MCP-enabled host match.
+        let exactLinked = CompanionDevicesView.preferredLinkedSession(
+            for: saved,
+            in: [olderDisabled, newerEnabled],
+            boundTargetID: olderDisabled.targetID
+        )
+        #expect(exactLinked?.targetID == olderDisabled.targetID)
+        let fallbackLinked = CompanionDevicesView.preferredLinkedSession(
+            for: saved,
+            in: [olderDisabled, newerEnabled],
+            boundTargetID: nil
+        )
+        #expect(fallbackLinked?.targetID == newerEnabled.targetID)
+    }
+
+    @Test func backgroundStreamDecoderProducesIOSurfaceBackedPixelBufferForH264() async throws {
+        let accessUnits = [
+            "AAAAAQkQAAAAAWdCwAraEJsBEAAAAwAQAAADAEjxImoAAAABaM4PyAAAAWWIhDoRigACGPHAAED2OAAIeUnJyddddddddddddeA=",
+            "AAAAAQkwAAABQZogF6CM"
+        ]
+        let decoder = CompanionDesktopStreamDecoder()
+        let generation = UUID()
+        for bytes in accessUnits {
+            let observation = try CompanionDesktopObservation(CompanionDesktopEnvelope(
+                kind: "frame", id: nil, operation: nil, generation: generation, sessionId: 1,
+                body: [
+                    "frameID": .string(UUID().uuidString),
+                    "observationID": .string(UUID().uuidString),
+                    "width": .integer(64),
+                    "height": .integer(64),
+                    "codec": .string("h264"),
+                    "capturedAt": .string(ISO8601DateFormatter().string(from: Date())),
+                ],
+                payloadBase64: bytes
+            ))
+            let surface = try await decoder.decode(observation)
+            guard case .pixelBuffer(let pixelBuffer) = surface else {
+                Issue.record("Expected IOSurface-backed CVPixelBuffer for H.264 stream frame")
+                return
+            }
+            #expect(CVPixelBufferGetWidth(pixelBuffer) == 64)
+            #expect(CVPixelBufferGetHeight(pixelBuffer) == 64)
+            #expect(CVPixelBufferGetIOSurface(pixelBuffer) != nil)
+        }
+    }
+
     private func dualRouteFixture(preference: CompanionTransportPreference) async throws
         -> (CompanionDevicesModel, CompanionDeviceRegistry, DirectRouteProbe, UUID) {
         let persistence = DirectMemoryPersistence()
@@ -600,9 +745,14 @@ private actor DirectMemoryPersistence: CompanionDevicePersistence {
 private actor DirectRouteProbe: CompanionDeviceConnection {
     private(set) var openedConfigurations: [CompanionIPCOpen] = []
     private var failDirect = false
+    private var nextJobError: String?
 
     func setFailDirect(_ fail: Bool) {
         failDirect = fail
+    }
+
+    func setNextJobError(_ code: String?) {
+        nextJobError = code
     }
 
     func open(_ configuration: CompanionIPCOpen) async throws -> CompanionIPCState {
@@ -616,7 +766,7 @@ private actor DirectRouteProbe: CompanionDeviceConnection {
 
     func status(grantID: UUID) throws -> CompanionControlStatus {
         try CompanionIPCCodec.decodePayload(
-            Data(#"{"capabilities":["device.status","job.get"],"maximumPayloadBytes":65536,"maximumOutputChunkBytes":32768}"#.utf8),
+            Data(#"{"capabilities":["device.status","job.submit","job.get","job.cancel","job.output"],"maximumPayloadBytes":65536,"maximumOutputChunkBytes":32768}"#.utf8),
             as: CompanionControlStatus.self
         )
     }
@@ -626,10 +776,12 @@ private actor DirectRouteProbe: CompanionDeviceConnection {
     }
 
     func job(grantID: UUID, jobID: UUID) throws -> CompanionJobReceipt {
+        if let code = nextJobError { throw CompanionClientError.remote(code) }
         throw CompanionClientError.invalidReply
     }
 
     func cancel(grantID: UUID, jobID: UUID) throws -> CompanionJobReceipt {
+        if let code = nextJobError { throw CompanionClientError.remote(code) }
         throw CompanionClientError.invalidReply
     }
 

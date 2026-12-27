@@ -138,6 +138,34 @@ actor CompanionTargetRouteStore {
         return document.routes.filter { $0.deviceID == deviceID }
     }
 
+    /// Best-effort read-only lookup of the saved control grant ID bound to a paired Companion device.
+    func boundGrantID(forDeviceID deviceID: UUID) async -> UUID? {
+        guard let (_, document) = try? await read() else { return nil }
+        return document.routes.first(where: { $0.deviceID == deviceID })?.grantID
+    }
+
+    /// Best-effort read-only lookup of the saved target UUID bound to a paired Companion device.
+    func boundTargetID(forDeviceID deviceID: UUID) async -> UUID? {
+        guard let (_, document) = try? await read() else { return nil }
+        return document.routes.first(where: { $0.deviceID == deviceID })?.targetID
+    }
+
+    /// Best-effort read-only map of paired Companion device IDs to their bound sidebar target IDs.
+    func boundTargetMap() async -> [UUID: UUID] {
+        guard let (_, document) = try? await read() else { return [:] }
+        var map: [UUID: UUID] = [:]
+        for route in document.routes {
+            map[route.deviceID] = route.targetID
+        }
+        return map
+    }
+
+    /// Best-effort read-only set of sidebar target IDs currently bound to a Companion device.
+    func boundTargetIDs() async -> Set<UUID> {
+        guard let (_, document) = try? await read() else { return [] }
+        return Set(document.routes.map(\.targetID))
+    }
+
     func bind(targetID: UUID, targetBinding: String, deviceID: UUID, grantID: UUID,
               fileGrantID: UUID? = nil, rdpGrantID: UUID? = nil, pairingID: UUID? = nil,
               desktopRoute: CompanionDesktopRoutePreference? = nil) async throws {

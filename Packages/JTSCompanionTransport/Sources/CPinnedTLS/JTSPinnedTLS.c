@@ -214,6 +214,11 @@ int jts_tls_feed(JTSPinnedTLS *tls, const uint8_t *bytes, size_t count) {
     return BIO_write(tls->incoming, bytes, (int)count) == (int)count ? 1 : -1;
 }
 
+size_t jts_tls_pending_outgoing(const JTSPinnedTLS *tls) {
+    if (!tls || !tls->outgoing) return 0;
+    return BIO_ctrl_pending(tls->outgoing);
+}
+
 int jts_tls_drain(JTSPinnedTLS *tls, uint8_t *bytes, size_t capacity, size_t *written) {
     if (written) *written = 0;
     if (!tls || !bytes || !written || !capacity || capacity > JTS_TLS_CHUNK_LIMIT) return -1;
