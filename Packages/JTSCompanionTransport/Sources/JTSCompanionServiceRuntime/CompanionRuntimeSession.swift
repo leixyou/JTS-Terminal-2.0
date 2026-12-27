@@ -85,6 +85,14 @@ actor DirectCompanionRuntimeSession: CompanionRuntimeSession {
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
             reply = try CompanionIPCCodec.encodePayload(await client.status(grantID: input.grantID))
             lastKeepaliveGrantID = input.grantID
+        case .updateCheck:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
+            reply = try CompanionIPCCodec.encodePayload(await client.checkUpdate(grantID: input.grantID))
+            lastKeepaliveGrantID = input.grantID
+        case .updateApply:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
+            reply = try CompanionIPCCodec.encodePayload(await client.applyUpdate(grantID: input.grantID))
+            lastKeepaliveGrantID = input.grantID
         case .submit:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCSubmit.self)
             reply = try CompanionIPCCodec.encodePayload(await client.submit(jobID: input.jobID, grantID: input.grantID,
@@ -160,6 +168,12 @@ struct PinnedCompanionRuntimeSession: CompanionRuntimeSession {
         case .status:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
             return try CompanionIPCCodec.encodePayload(await client.status(grantID: input.grantID))
+        case .updateCheck:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
+            return try CompanionIPCCodec.encodePayload(await client.checkUpdate(grantID: input.grantID))
+        case .updateApply:
+            let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCGrant.self)
+            return try CompanionIPCCodec.encodePayload(await client.applyUpdate(grantID: input.grantID))
         case .submit:
             let input = try CompanionIPCCodec.decodePayload(request.payload, as: CompanionIPCSubmit.self)
             return try CompanionIPCCodec.encodePayload(await client.submit(jobID: input.jobID, grantID: input.grantID,

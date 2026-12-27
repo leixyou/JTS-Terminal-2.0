@@ -1,6 +1,7 @@
 #if ENABLE_RDP_2
 import Foundation
 import JTSCompanionDevices
+import JTSCompanionIPC
 
 extension CompanionDeviceMCPHandler {
     func status(_ request: CompanionDeviceMCPRequest, targetBinding: String,
@@ -59,6 +60,33 @@ extension CompanionDeviceMCPHandler {
         try authorize()
         guard let binding else {
             return envelope(request, extra: ["state": "unbound", "ready": false])
+        }
+        if request.action == "updateCheck" || request.action == "updateApply" {
+            let route = try await devices.mcpConnect(deviceID: binding.deviceID, grantID: binding.grantID, authorize: authorize)
+            try authorize()
+            let updateStatus = request.action == "updateApply"
+                ? try await devices.mcpApplyUpdate(route: route, authorize: authorize)
+                : try await devices.mcpCheckUpdate(route: route, authorize: authorize)
+            try authorize()
+            return envelope(request, binding: binding, extra: [
+                "state": "ready",
+                "ready": true,
+                "update": [
+                    "repository": updateStatus.repository,
+                    "currentVersion": updateStatus.currentVersion,
+                    "currentReleaseId": updateStatus.currentReleaseId,
+                    "currentSequence": updateStatus.currentSequence,
+                    "updateAvailable": updateStatus.updateAvailable,
+                    "latestVersion": updateStatus.latestVersion ?? NSNull(),
+                    "latestReleaseId": updateStatus.latestReleaseId ?? NSNull(),
+                    "latestSequence": updateStatus.latestSequence ?? NSNull(),
+                    "state": updateStatus.state,
+                    "progressPercent": updateStatus.progressPercent,
+                    "lastErrorCode": updateStatus.lastErrorCode ?? NSNull(),
+                    "lastCheckedAtUtc": updateStatus.lastCheckedAtUtc ?? NSNull(),
+                    "lastUpdatedAtUtc": updateStatus.lastUpdatedAtUtc ?? NSNull(),
+                ],
+            ])
         }
         if request.action == "connect" {
             _ = try await devices.mcpConnect(deviceID: binding.deviceID, grantID: binding.grantID, authorize: authorize)

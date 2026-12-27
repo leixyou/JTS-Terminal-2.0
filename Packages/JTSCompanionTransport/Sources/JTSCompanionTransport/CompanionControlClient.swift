@@ -27,6 +27,18 @@ public actor CompanionControlClient {
         return result
     }
 
+    public func checkUpdate(grantID: UUID) async throws -> CompanionUpdateStatus {
+        let result: CompanionUpdateStatus = try await request("update.check", grantID: grantID, parameters: Empty())
+        do { try result.validate() } catch { try await invalidResponse() }
+        return result
+    }
+
+    public func applyUpdate(grantID: UUID) async throws -> CompanionUpdateStatus {
+        let result: CompanionUpdateStatus = try await request("update.apply", grantID: grantID, parameters: Empty())
+        do { try result.validate() } catch { try await invalidResponse() }
+        return result
+    }
+
     public func submit(jobID: UUID, grantID: UUID, kind: String, deadline: Date, payload: Data,
                        allowDisconnected: Bool = false) async throws -> CompanionJobReceipt {
         let time = floor(deadline.timeIntervalSince1970 * 1000)

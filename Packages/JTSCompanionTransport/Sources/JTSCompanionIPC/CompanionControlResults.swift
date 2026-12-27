@@ -12,7 +12,7 @@ public struct CompanionControlStatus: CompanionIPCPayload {
 
     public func validate() throws {
         guard Set(capabilities).count == capabilities.count,
-              Set(capabilities).isSubset(of: ["device.status", "job.submit", "job.get", "job.cancel", "job.output", "desktop.authorize"]),
+              Set(capabilities).isSubset(of: ["device.status", "job.submit", "job.get", "job.cancel", "job.output", "desktop.authorize", "update.check", "update.apply"]),
               (1...65536).contains(maximumPayloadBytes), (1...32768).contains(maximumOutputChunkBytes) else {
             throw ControlResultValidationError.invalidValue
         }
@@ -85,3 +85,83 @@ public struct CompanionJobOutput: CompanionIPCPayload, CustomStringConvertible, 
 }
 
 private enum ControlResultValidationError: Error { case invalidValue }
+
+public struct CompanionUpdateStatus: CompanionIPCPayload, Equatable {
+    public let repository: String
+    public let currentVersion: String
+    public let currentReleaseId: String
+    public let currentSequence: Int64
+    public let updateAvailable: Bool
+    public let latestVersion: String?
+    public let latestReleaseId: String?
+    public let latestSequence: Int64?
+    public let state: String
+    public let progressPercent: Int
+    public let lastErrorCode: String?
+    public let lastCheckedAtUtc: String?
+    public let lastUpdatedAtUtc: String?
+
+    public static let requiredKeys: Set<String> = [
+        "repository", "currentVersion", "currentReleaseId", "currentSequence",
+        "updateAvailable", "latestVersion", "latestReleaseId", "latestSequence",
+        "state", "progressPercent", "lastErrorCode", "lastCheckedAtUtc", "lastUpdatedAtUtc"
+    ]
+
+    private enum CodingKeys: String, CodingKey {
+        case repository, currentVersion, currentReleaseId, currentSequence
+        case updateAvailable, latestVersion, latestReleaseId, latestSequence
+        case state, progressPercent, lastErrorCode, lastCheckedAtUtc, lastUpdatedAtUtc
+    }
+
+    public init(repository: String, currentVersion: String, currentReleaseId: String, currentSequence: Int64,
+                updateAvailable: Bool, latestVersion: String?, latestReleaseId: String?, latestSequence: Int64?,
+                state: String, progressPercent: Int, lastErrorCode: String?, lastCheckedAtUtc: String?, lastUpdatedAtUtc: String?) {
+        self.repository = repository; self.currentVersion = currentVersion
+        self.currentReleaseId = currentReleaseId; self.currentSequence = currentSequence
+        self.updateAvailable = updateAvailable; self.latestVersion = latestVersion
+        self.latestReleaseId = latestReleaseId; self.latestSequence = latestSequence
+        self.state = state; self.progressPercent = progressPercent
+        self.lastErrorCode = lastErrorCode; self.lastCheckedAtUtc = lastCheckedAtUtc
+        self.lastUpdatedAtUtc = lastUpdatedAtUtc
+    }
+
+    public func validate() throws {
+        let validStates: Set<String> = ["idle", "checking", "downloading", "verifying", "applying", "succeeded", "rolledBack", "failed"]
+        guard (1...128).contains(repository.utf8.count),
+              (1...64).contains(currentVersion.utf8.count),
+              (1...64).contains(currentReleaseId.utf8.count),
+              currentSequence >= 0,
+              (latestVersion?.utf8.count ?? 1) <= 64,
+              (latestReleaseId?.utf8.count ?? 1) <= 64,
+              (latestSequence ?? 1) >= 1,
+              validStates.contains(state),
+              (0...100).contains(progressPercent),
+              (lastCheckedAtUtc?.utf8.count ?? 0) <= 64,
+              (lastUpdatedAtUtc?.utf8.count ?? 0) <= 64 else {
+            throw ControlResultValidationError.invalidValue
+        }
+        if let code = lastErrorCode {
+            guard (1...64).contains(code.utf8.count),
+                  code.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }) else {
+                throw ControlResultValidationError.invalidValue
+            }
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(repository, forKey: .repository)
+        try values.encode(currentVersion, forKey: .currentVersion)
+        try values.encode(currentReleaseId, forKey: .currentReleaseId)
+        try values.encode(currentSequence, forKey: .currentSequence)
+        try values.encode(updateAvailable, forKey: .updateAvailable)
+        try values.encode(latestVersion, forKey: .latestVersion)
+        try values.encode(latestReleaseId, forKey: .latestReleaseId)
+        try values.encode(latestSequence, forKey: .latestSequence)
+        try values.encode(state, forKey: .state)
+        try values.encode(progressPercent, forKey: .progressPercent)
+        try values.encode(lastErrorCode, forKey: .lastErrorCode)
+        try values.encode(lastCheckedAtUtc, forKey: .lastCheckedAtUtc)
+        try values.encode(lastUpdatedAtUtc, forKey: .lastUpdatedAtUtc)
+    }
+}

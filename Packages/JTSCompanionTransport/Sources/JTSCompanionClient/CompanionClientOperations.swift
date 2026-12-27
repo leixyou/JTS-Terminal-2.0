@@ -11,6 +11,12 @@ public extension CompanionTransportClient {
     func status(grantID: UUID) async throws -> CompanionControlStatus {
         try await perform(.status, payload: CompanionIPCGrant(grantID: grantID), response: CompanionControlStatus.self)
     }
+    func checkUpdate(grantID: UUID) async throws -> CompanionUpdateStatus {
+        try await perform(.updateCheck, payload: CompanionIPCGrant(grantID: grantID), response: CompanionUpdateStatus.self)
+    }
+    func applyUpdate(grantID: UUID) async throws -> CompanionUpdateStatus {
+        try await perform(.updateApply, payload: CompanionIPCGrant(grantID: grantID), response: CompanionUpdateStatus.self)
+    }
     func submit(_ request: CompanionIPCSubmit) async throws -> CompanionJobReceipt {
         try await perform(.submit, payload: request, response: CompanionJobReceipt.self)
     }

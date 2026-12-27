@@ -671,6 +671,12 @@ struct CompanionDevicesView: View {
                         }
                     }
 
+                    // Signed GitHub Releases Self-Update card
+                    if let route = model.selectedRoute,
+                       route.hasRoute || route.updateStatus != nil || route.updateApplying {
+                        companionUpdateCard(device: device, route: route)
+                    }
+
                     // PowerShell Tasks card
                     if let route = model.selectedRoute {
                         CompanionJobsView(model: model, route: route, language: language)
@@ -892,6 +898,144 @@ struct CompanionDevicesView: View {
             selection = .windows(id)
         } else if let mac = macSessions.first {
             selection = .mac(mac.persistentModelID)
+        }
+    }
+
+    private func companionUpdateCard(device: CompanionSavedDevice, route: CompanionDeviceRoute) -> some View {
+        let canCheck = route.hasRoute && route.verifiedGrant != nil && route.capabilities.contains("update.check")
+        let canApply = route.hasRoute && route.verifiedGrant != nil && route.capabilities.contains("update.apply")
+        let status = route.updateStatus
+        let isBusyUpdating = route.updateChecking || route.updateApplying || route.busy
+
+        return ObsidianCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 8) {
+                    ObsidianSectionHeader(title: t("Companion Self-Update", "Companion 自动更新"))
+                    Spacer()
+                    if route.updateReconnecting {
+                        ObsidianStatusPill(text: t("Restarting…", "服务重启中…"), tone: .amber, dot: true)
+                    } else if let status {
+                        if status.state == "downloading" {
+                            ObsidianStatusPill(text: t("Downloading \(status.progressPercent)%", "下载中 \(status.progressPercent)%"), tone: .ai, dot: true)
+                        } else if status.state == "verifying" {
+                            ObsidianStatusPill(text: t("Verifying Signature…", "校验 P-256 签名…"), tone: .ai, dot: true)
+                        } else if status.state == "applying" {
+                            ObsidianStatusPill(text: t("Applying Update…", "正在替换并重启…"), tone: .amber, dot: true)
+                        } else if status.state == "rolledBack" {
+                            ObsidianStatusPill(text: t("Rolled Back", "已自动回滚"), tone: .rose)
+                        } else if status.updateAvailable {
+                            ObsidianStatusPill(text: t("Update Available", "有新版本"), tone: .amber, dot: true)
+                        } else if status.state == "succeeded" {
+                            ObsidianStatusPill(text: t("Updated", "已更新"), tone: .emerald, systemImage: "checkmark")
+                        } else if status.lastErrorCode == nil {
+                            ObsidianStatusPill(text: t("Up to Date", "已是最新"), tone: .emerald, systemImage: "checkmark")
+                        }
+                    }
+                }
+
+                if let status {
+                    HStack(spacing: 12) {
+                        ObsidianInsetWell(paddingHorizontal: 10, paddingVertical: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(t("Installed", "当前版本"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.mutedText)
+                                Text("\(status.currentVersion) (\(status.currentReleaseId)) · #\(status.currentSequence)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(palette.primaryText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        if let latest = status.latestVersion {
+                            ObsidianInsetWell(paddingHorizontal: 10, paddingVertical: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(t("GitHub Release", "GitHub 最新版"))
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(palette.mutedText)
+                                    Text("\(latest)\(status.latestSequence.map { " · #\($0)" } ?? "")")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(status.updateAvailable ? palette.amber : palette.emerald)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+
+                    if status.state == "downloading" || status.state == "verifying" || status.state == "applying" || route.updateReconnecting {
+                        ProgressView(value: Double(status.progressPercent), total: 100)
+                            .progressViewStyle(.linear)
+                    }
+                } else {
+                    Text(t("Checks P-256 signed GitHub Releases from leixyou/JTS-Windows-Companion and applies updates without UAC, with automatic rollback if service startup fails.",
+                           "从 leixyou/JTS-Windows-Companion 拉取经 P-256 签名的 GitHub Release，由受限 LocalSystem 服务免 UAC 原子替换并在启动异常时自动回滚。"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondaryText)
+                }
+
+                if let errorCode = route.updateErrorCode ?? status?.lastErrorCode {
+                    Text(updateErrorHint(errorCode))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.rose)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await model.checkForCompanionUpdate(deviceID: device.id) }
+                    } label: {
+                        Label(t("Check for Updates", "检查更新"), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .neutral, compact: true))
+                    .disabled(!canCheck || isBusyUpdating)
+
+                    if let status, status.updateAvailable {
+                        Button {
+                            Task { await model.applyCompanionUpdateAndMonitor(deviceID: device.id) }
+                        } label: {
+                            Label(t("Update Now (Zero-UAC)", "立即免 UAC 更新"), systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+                        .disabled(!canApply || isBusyUpdating)
+                    }
+
+                    Spacer()
+
+                    if !canCheck && route.hasRoute && route.verifiedGrant == nil {
+                        Text(t("Verify control grant above first.", "请先在上方验证控制授权。"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.mutedText)
+                    } else if !canCheck && route.verifiedGrant != nil {
+                        Text(t("Windows Companion needs a one-time upgrade to support self-updates.", "当前 Windows 端尚未包含自动更新服务，请先安装一次支持自动更新的 Release 版本。"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.mutedText)
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateErrorHint(_ code: String) -> String {
+        switch code {
+        case "UPDATE_TRUST_KEY_MISSING", "REMOTE_UPDATE_TRUST_KEY_MISSING":
+            return t("This Windows build has no embedded release public key (\(code)). Install an official GitHub Release once first.",
+                     "当前 Windows 端缺少内置发布公钥（\(code)），需先手动安装一次官方 GitHub Release。")
+        case "UPDATE_SIGNATURE_INVALID", "REMOTE_UPDATE_SIGNATURE_INVALID":
+            return t("P-256 signature verification failed (\(code)). If Windows is running a disposable development build, install the official Release once to trust the release key.",
+                     "P-256 签名校验未通过（\(code)）。若 Windows 当前是临时开发密钥版本，请先手动安装一次正式 GitHub Release 以切换信任公钥。")
+        case "UPDATE_RELEASE_NOT_FOUND", "REMOTE_UPDATE_RELEASE_NOT_FOUND":
+            return t("No signed GitHub Release is published yet (\(code)).", "GitHub Releases 尚未发布带签名的更新包（\(code)）。")
+        case "UPDATE_ALREADY_CURRENT", "REMOTE_UPDATE_ALREADY_CURRENT":
+            return t("Windows Companion is already running the latest signed release.", "Windows Companion 已是最新签名版本。")
+        case "UPDATE_ROLLBACK_REJECTED", "REMOTE_UPDATE_ROLLBACK_REJECTED":
+            return t("Rejected older update sequence (anti-rollback protection: \(code)).", "已拦截旧版本序列号（防降级保护：\(code)）。")
+        case "UPDATE_ROLLED_BACK", "REMOTE_UPDATE_ROLLED_BACK":
+            return t("Update failed post-start verification and was automatically rolled back (\(code)).", "更新后健康检查失败，已自动回滚到旧版本（\(code)）。")
+        default:
+            return t("Update status error: \(code)", "更新状态错误：\(code)")
         }
     }
 

@@ -1,5 +1,6 @@
 #if ENABLE_RDP_2
 import Foundation
+import JTSCompanionClient
 import JTSCompanionIPC
 
 extension CompanionDevicesModel {
@@ -99,6 +100,185 @@ extension CompanionDevicesModel {
         try output.validate()
         guard output.jobId == jobID.uuidString.lowercased(), output.offset == offset, output.data.count <= count else { throw CompanionJobError.invalidReply }
         return output
+    }
+
+    func mcpCheckUpdate(route: CompanionDeviceRoute, authorize: MCPAuthorityCheck) async throws -> CompanionUpdateStatus {
+        guard route.hasRoute, route.capabilities.contains("update.check"), let grant = route.verifiedGrant,
+              let client = route.connection, let token = route.begin() else {
+            throw deviceFailure("UPDATE_UNAVAILABLE", "The device is busy or does not support signed self-updates.")
+        }
+        route.updateChecking = true
+        route.updateErrorCode = nil
+        defer {
+            route.updateChecking = false
+            route.finish(token)
+        }
+        _ = try await trustedConfiguration(route, token: token); try authorize()
+        do {
+            let status = try await client.checkUpdate(grantID: grant)
+            _ = try await trustedConfiguration(route, token: token); try authorize()
+            try status.validate()
+            route.updateStatus = status
+            route.updateErrorCode = status.lastErrorCode
+            return status
+        } catch let error as CompanionClientError {
+            if case .remote(let code) = error {
+                route.updateErrorCode = code
+                throw deviceFailure(code, "Windows Companion update check returned \(code).")
+            }
+            failed(error, route: route, token: token)
+            throw deviceFailure("UPDATE_CHECK_FAILED", "Failed to query Windows Companion update status.")
+        }
+    }
+
+    func mcpApplyUpdate(route: CompanionDeviceRoute, authorize: MCPAuthorityCheck) async throws -> CompanionUpdateStatus {
+        guard route.hasRoute, route.capabilities.contains("update.apply"), let grant = route.verifiedGrant,
+              let client = route.connection, let token = route.begin() else {
+            throw deviceFailure("UPDATE_UNAVAILABLE", "The device is busy or does not support zero-UAC signed updates.")
+        }
+        route.updateApplying = true
+        route.updateErrorCode = nil
+        defer {
+            route.updateApplying = false
+            route.finish(token)
+        }
+        _ = try await trustedConfiguration(route, token: token); try authorize()
+        do {
+            let status = try await client.applyUpdate(grantID: grant)
+            _ = try await trustedConfiguration(route, token: token); try authorize()
+            try status.validate()
+            route.updateStatus = status
+            route.updateErrorCode = status.lastErrorCode
+            return status
+        } catch let error as CompanionClientError {
+            if case .remote(let code) = error {
+                route.updateErrorCode = code
+                throw deviceFailure(code, "Windows Companion update apply returned \(code).")
+            }
+            failed(error, route: route, token: token)
+            throw deviceFailure("UPDATE_APPLY_FAILED", "Failed to start Windows Companion self-update.")
+        }
+    }
+
+    func checkForCompanionUpdate(deviceID: UUID) async {
+        guard let route = routes[deviceID], route.hasRoute, route.capabilities.contains("update.check"),
+              let grant = route.verifiedGrant, let client = route.connection,
+              let token = route.begin() else { return }
+        route.updateChecking = true
+        route.updateErrorCode = nil
+        defer {
+            route.updateChecking = false
+            route.finish(token)
+        }
+        do {
+            _ = try await trustedConfiguration(route, token: token)
+            let status = try await client.checkUpdate(grantID: grant)
+            _ = try await trustedConfiguration(route, token: token)
+            try status.validate()
+            route.updateStatus = status
+            route.updateErrorCode = status.lastErrorCode
+        } catch let error as CompanionClientError {
+            if case .remote(let code) = error {
+                route.updateErrorCode = code
+            } else {
+                failed(error, route: route, token: token)
+            }
+        } catch {
+            route.updateErrorCode = "UPDATE_CHECK_FAILED"
+        }
+    }
+
+    func applyCompanionUpdateAndMonitor(deviceID: UUID) async {
+        guard let route = routes[deviceID], route.hasRoute, route.capabilities.contains("update.apply"),
+              let grant = route.verifiedGrant else { return }
+        route.updateApplying = true
+        route.updateReconnecting = false
+        route.updateErrorCode = nil
+        defer {
+            route.updateApplying = false
+            route.updateReconnecting = false
+        }
+
+        // 1. Trigger signed download + verify + apply on Windows.
+        do {
+            guard let client = route.connection, let token = route.begin() else { return }
+            defer { route.finish(token) }
+            _ = try await trustedConfiguration(route, token: token)
+            let initial = try await client.applyUpdate(grantID: grant)
+            try initial.validate()
+            route.updateStatus = initial
+            route.updateErrorCode = initial.lastErrorCode
+        } catch let error as CompanionClientError {
+            if case .remote(let code) = error {
+                route.updateErrorCode = code
+            } else {
+                route.updateErrorCode = "UPDATE_APPLY_FAILED"
+            }
+            return
+        } catch {
+            route.updateErrorCode = "UPDATE_APPLY_FAILED"
+            return
+        }
+
+        // 2. Poll progress until Windows either finishes downloading/restarts services or reports failure.
+        var sawApplyingOrDisconnect = false
+        for _ in 0..<180 {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+
+            if !route.hasRoute {
+                sawApplyingOrDisconnect = true
+                route.updateReconnecting = true
+                await connect(deviceID: deviceID)
+                if route.hasRoute {
+                    await checkGrant(grant.uuidString, deviceID: deviceID)
+                }
+                if !route.hasRoute || route.verifiedGrant != grant {
+                    continue
+                }
+                route.updateReconnecting = false
+            }
+
+            guard let client = route.connection, let token = route.begin() else { continue }
+            var polled: CompanionUpdateStatus?
+            var lostConnection = false
+            do {
+                _ = try await trustedConfiguration(route, token: token)
+                let status = try await client.checkUpdate(grantID: grant)
+                try status.validate()
+                polled = status
+                route.updateStatus = status
+                route.updateErrorCode = status.lastErrorCode
+            } catch let error as CompanionClientError {
+                if case .remote(let code) = error {
+                    route.updateErrorCode = code
+                    route.finish(token)
+                    return
+                }
+                route.disconnect()
+                lostConnection = true
+            } catch {
+                route.disconnect()
+                lostConnection = true
+            }
+            route.finish(token)
+
+            if lostConnection {
+                sawApplyingOrDisconnect = true
+                route.updateReconnecting = true
+                continue
+            }
+
+            if let status = polled {
+                if status.state == "applying" {
+                    sawApplyingOrDisconnect = true
+                } else if status.state == "succeeded" || status.state == "rolledBack" || status.state == "failed" {
+                    return
+                } else if sawApplyingOrDisconnect && status.state == "idle" {
+                    return
+                }
+            }
+        }
     }
 
     func deviceFailure(_ code: String, _ message: String) -> WindowsMCPToolError {

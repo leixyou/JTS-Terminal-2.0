@@ -179,5 +179,15 @@ struct CompanionDeviceMCPTests {
             "action": "list", "rootId": "shared", "path": ".", "limit": 101])
         #expect(throws: WindowsMCPToolError.self) { try CompanionDeviceFilePlan(tooLarge) }
     }
+
+    @Test func updateCheckAndApplyStatusActionsValidateCapabilities() throws {
+        let check = try CompanionDeviceMCPRequest(tool: .status, arguments: ["targetId": target, "action": "updateCheck"])
+        #expect(check.action == "updateCheck")
+        #expect(check.capabilities == [.discovery])
+
+        let apply = try CompanionDeviceMCPRequest(tool: .status, arguments: ["targetId": target, "action": "updateApply"])
+        #expect(apply.action == "updateApply")
+        #expect(apply.capabilities == [.desktopControl])
+    }
 }
 #endif

@@ -13,12 +13,20 @@ nonisolated protocol CompanionDeviceConnection: Sendable {
     func cancel(grantID: UUID, jobID: UUID) async throws -> CompanionJobReceipt
     func output(_ request: CompanionIPCOutput) async throws -> CompanionJobOutput
     func authorizeDesktop(_ request: CompanionIPCDesktopAuthorization) async throws -> CompanionDesktopAcknowledgement
+    func checkUpdate(grantID: UUID) async throws -> CompanionUpdateStatus
+    func applyUpdate(grantID: UUID) async throws -> CompanionUpdateStatus
     func invalidate() async
 }
 extension CompanionTransportClient: CompanionDeviceConnection {}
 extension CompanionDeviceConnection {
     func authorizeDesktop(_ request: CompanionIPCDesktopAuthorization) async throws -> CompanionDesktopAcknowledgement {
         throw CompanionClientError.remote("DESKTOP_AUTHORIZATION_UNAVAILABLE")
+    }
+    func checkUpdate(grantID: UUID) async throws -> CompanionUpdateStatus {
+        throw CompanionClientError.remote("UPDATE_UNAVAILABLE")
+    }
+    func applyUpdate(grantID: UUID) async throws -> CompanionUpdateStatus {
+        throw CompanionClientError.remote("UPDATE_UNAVAILABLE")
     }
 }
 
@@ -37,6 +45,11 @@ final class CompanionDeviceRoute {
     var hasRoute = false
     var activeResolvedRoute: CompanionResolvedRoute?
     var jobs: [CompanionDeviceJob] = []
+    var updateStatus: CompanionUpdateStatus?
+    var updateChecking = false
+    var updateApplying = false
+    var updateReconnecting = false
+    var updateErrorCode: String?
     @ObservationIgnored var connection: (any CompanionDeviceConnection)?
     @ObservationIgnored var generation = UUID()
 
