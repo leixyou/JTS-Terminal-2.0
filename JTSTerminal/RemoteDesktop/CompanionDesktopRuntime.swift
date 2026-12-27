@@ -5,6 +5,30 @@ import ImageIO
 import JTSCompanionClient
 import JTSCompanionIPC
 
+/// Retained AI observation pairing the Windows-issued native observation with the exact
+/// PNG dimensions delivered to the AI client so scaled clicks map accurately back to native pixels.
+struct CompanionDesktopRetainedObservation: Sendable {
+    let observation: CompanionDesktopObservation
+    let imageWidth: Int
+    let imageHeight: Int
+
+    func mapPointToNative(x: Int, y: Int) -> (x: Int, y: Int)? {
+        guard (0..<imageWidth).contains(x), (0..<imageHeight).contains(y) else { return nil }
+        return (
+            Self.mapAxis(x, from: imageWidth, to: observation.width),
+            Self.mapAxis(y, from: imageHeight, to: observation.height)
+        )
+    }
+
+    static func mapAxis(_ value: Int, from sourceExtent: Int, to targetExtent: Int) -> Int {
+        guard sourceExtent > 0, targetExtent > 0 else { return 0 }
+        if sourceExtent == targetExtent { return min(max(0, value), targetExtent - 1) }
+        // Map the center of the AI-selected pixel in the downscaled image back to native pixels.
+        let mapped = Int(((Double(value) + 0.5) * Double(targetExtent) / Double(sourceExtent)).rounded(.down))
+        return min(max(0, mapped), targetExtent - 1)
+    }
+}
+
 @MainActor
 final class CompanionDesktopSession {
     let id = UUID()
@@ -26,7 +50,7 @@ final class CompanionDesktopSession {
     var supportsDirectManualInput: Bool {
         remoteState["capabilities"]?.objectValue?["manualInput"]?.boolValue == true
     }
-    var observations: [String: CompanionDesktopObservation] = [:]
+    var observations: [String: CompanionDesktopRetainedObservation] = [:]
     var uiaObservations: [String: (id: String, generation: UUID, expiresAt: Date)] = [:]
     var polling: Task<Void, Never>?
     var busy = false

@@ -16,9 +16,10 @@ extension CompanionDesktopRuntime {
                 return try await performSemanticAction(parsed, arguments: arguments, session: session, clientID: clientID, authorize: authorize)
             }
         }
-        guard let observed = session.observations[clientID] else {
+        guard let retained = session.observations[clientID] else {
             throw WindowsMCPToolError(code: .stateConflict, message: "Read this desktop before raw input or credential fill.")
         }
+        let observed = retained.observation
         try observed.requireFresh(generation: session.generation, sessionID: session.windowsSessionID)
         if arguments["action"] as? String == "fillCredential" {
             return try await fillCredential(arguments, session: session, observed: observed, authorize: authorize)
@@ -29,10 +30,10 @@ extension CompanionDesktopRuntime {
         }
         var body: [String: DesktopJSONValue] = ["observationID": .string(observed.observationID.uuidString.lowercased())]
         if let point = parsed.point {
-            guard (0..<observed.width).contains(point.x), (0..<observed.height).contains(point.y) else {
+            guard let mapped = retained.mapPointToNative(x: point.x, y: point.y) else {
                 throw WindowsMCPToolError(code: .invalidArgument, message: "Coordinates are outside the observed framebuffer.")
             }
-            body["x"] = .integer(Int64(point.x)); body["y"] = .integer(Int64(point.y))
+            body["x"] = .integer(Int64(mapped.x)); body["y"] = .integer(Int64(mapped.y))
         }
         body["button"] = .string(parsed.mouseButton?.rawValue ?? "left")
         switch parsed.action {

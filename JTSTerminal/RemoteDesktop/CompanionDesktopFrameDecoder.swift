@@ -77,19 +77,68 @@ actor CompanionDesktopStreamDecoder {
     }
 }
 
+/// Encoded AI observation PNG plus both returned-image and native remote screen dimensions.
+struct CompanionDesktopSnapshotImage: Sendable {
+    let pngData: Data
+    let width: Int
+    let height: Int
+    let nativeWidth: Int
+    let nativeHeight: Int
+}
+
 /// Decoder resources are scoped to one Windows session generation.
 @MainActor
 final class CompanionDesktopFrameDecoder {
+    nonisolated static let defaultObserveMaxWidth = 1_280
+
     static func snapshotPNG(_ observation: CompanionDesktopObservation) throws -> Data {
+        try snapshotImage(observation, maxWidth: nil).pngData
+    }
+
+    nonisolated static func snapshotImage(_ observation: CompanionDesktopObservation, maxWidth: Int?) throws -> CompanionDesktopSnapshotImage {
         guard observation.codec == "jpeg" else { throw CompanionDesktopError.invalidFrame }
-        let image = try decodeJPEG(observation)
+        let decoded = try decodeJPEG(observation)
+        let targetImage: CGImage
+        let targetWidth: Int
+        let targetHeight: Int
+        if let maxWidth, maxWidth > 0, observation.width > maxWidth {
+            targetWidth = maxWidth
+            targetHeight = max(1, Int((Double(observation.height) * Double(maxWidth) / Double(observation.width)).rounded()))
+            let colorSpace = decoded.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            guard let context = CGContext(
+                data: nil,
+                width: targetWidth,
+                height: targetHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else {
+                throw CompanionDesktopError.invalidFrame
+            }
+            context.interpolationQuality = .high
+            context.draw(decoded, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            guard let scaled = context.makeImage() else { throw CompanionDesktopError.invalidFrame }
+            targetImage = scaled
+        } else {
+            targetImage = decoded
+            targetWidth = observation.width
+            targetHeight = observation.height
+        }
         let bytes = NSMutableData()
         guard let output = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else {
             throw CompanionDesktopError.invalidFrame
         }
-        CGImageDestinationAddImage(output, image, nil)
+        CGImageDestinationAddImage(output, targetImage, nil)
         guard CGImageDestinationFinalize(output) else { throw CompanionDesktopError.invalidFrame }
-        return bytes as Data
+        return CompanionDesktopSnapshotImage(
+            pngData: bytes as Data,
+            width: targetWidth,
+            height: targetHeight,
+            nativeWidth: observation.width,
+            nativeHeight: observation.height
+        )
     }
 
     private var decompressor: VTDecompressionSession?

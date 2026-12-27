@@ -62,7 +62,7 @@ extension CompanionDesktopRuntime {
         case .staleObservation:
             return WindowsMCPToolError(
                 code: .stateConflict,
-                message: "Desktop observation expired (older than 10 seconds). Call jts_desktop_observe again before sending raw input.",
+                message: "Desktop observation expired (older than \(Int(CompanionDesktopObservation.maximumActionableAge)) seconds). Call jts_desktop_observe again before sending raw input.",
                 details: ["desktopCode": "DESKTOP_OBSERVATION_STALE"]
             )
         case .sessionChanged:
@@ -113,27 +113,43 @@ extension CompanionDesktopRuntime {
             let state = try await request("status", session: session, body: [:]); session.accept(state)
             return WindowsMCPToolResponse(structuredContent: metadata(session))
         case .desktopObserve:
+            let effectiveMaxWidth = try Self.observeMaxWidth(arguments["maxWidth"])
             let deadline = Date().addingTimeInterval(15)
             session.beginPollingPause(); defer { session.endPollingPause() }
             while session.busy {
                 guard Date() < deadline else { throw failure("DESKTOP_BUSY") }
                 try await Task.sleep(for: .milliseconds(10)); try authorize()
             }
-            let observed = try await observe(session)
+            let observed = try await observe(session, retainObservation: true, decodeForViewport: !session.streaming)
             try observed.requireFresh(generation: session.generation, sessionID: session.windowsSessionID)
+            // The viewport may already show a newer pushed frame. Decode and optionally downscale
+            // the retained observation off-MainActor so image and input authorization agree.
+            let snapshot = try await Task.detached(priority: .userInitiated) {
+                try CompanionDesktopFrameDecoder.snapshotImage(observed, maxWidth: effectiveMaxWidth)
+            }.value
+            try authorize()
             if session.observations.count >= 128,
-               let oldest = session.observations.min(by: { $0.value.capturedAt < $1.value.capturedAt })?.key {
+               let oldest = session.observations.min(by: { $0.value.observation.capturedAt < $1.value.observation.capturedAt })?.key {
                 session.observations[oldest] = nil
             }
-            session.observations[clientID] = observed
-            // The viewport may already show a newer pushed frame. Decode the
-            // retained observation itself so image and input authorization agree.
-            let bytes = try CompanionDesktopFrameDecoder.snapshotPNG(observed)
+            session.observations[clientID] = CompanionDesktopRetainedObservation(
+                observation: observed,
+                imageWidth: snapshot.width,
+                imageHeight: snapshot.height
+            )
             var result = metadata(session)
-            result.merge(["frameId": observed.frameID.uuidString.lowercased(), "observationId": observed.observationID.uuidString.lowercased(),
-                "pixelWidth": observed.width, "pixelHeight": observed.height, "mimeType": "image/png",
-                "capturedAt": ISO8601DateFormatter().string(from: observed.capturedAt)]) { _, new in new }
-            return WindowsMCPToolResponse(structuredContent: result, pngData: bytes)
+            result.merge([
+                "frameId": observed.frameID.uuidString.lowercased(),
+                "observationId": observed.observationID.uuidString.lowercased(),
+                "pixelWidth": snapshot.width,
+                "pixelHeight": snapshot.height,
+                "nativePixelWidth": snapshot.nativeWidth,
+                "nativePixelHeight": snapshot.nativeHeight,
+                "validForSeconds": Int(CompanionDesktopObservation.maximumActionableAge),
+                "mimeType": "image/png",
+                "capturedAt": ISO8601DateFormatter().string(from: observed.capturedAt),
+            ]) { _, new in new }
+            return WindowsMCPToolResponse(structuredContent: result, pngData: snapshot.pngData)
         case .desktopAction:
             let result = try await performNativeAction(arguments, session: session, clientID: clientID, authorize: authorize)
             var meta = metadata(session); meta["result"] = result.body.foundationValue
@@ -199,6 +215,25 @@ extension CompanionDesktopRuntime {
              "desktopGrantId": session.binding.desktopGrantID?.uuidString.lowercased() ?? "",
              "pairingId": session.binding.pairingID?.uuidString.lowercased() ?? ""]]
     }
+    private static func observeMaxWidth(_ raw: Any?) throws -> Int? {
+        guard let raw, !(raw is NSNull) else {
+            return CompanionDesktopFrameDecoder.defaultObserveMaxWidth
+        }
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            throw WindowsMCPToolError(code: .invalidArgument, message: "maxWidth must be 0 (native) or an integer between 320 and 7680.")
+        }
+        let doubleValue = number.doubleValue
+        guard doubleValue.isFinite, floor(doubleValue) == doubleValue else {
+            throw WindowsMCPToolError(code: .invalidArgument, message: "maxWidth must be an exact integer.")
+        }
+        let value = number.intValue
+        if value == 0 { return nil }
+        guard (320...7_680).contains(value) else {
+            throw WindowsMCPToolError(code: .invalidArgument, message: "maxWidth must be 0 (native) or between 320 and 7680.")
+        }
+        return value
+    }
+
     private static func capabilities(tool: WindowsMCPToolName, arguments: [String: Any]) -> Set<RemoteCapability> {
         switch tool {
         case .openDesktop: return [.discovery, .desktopControl]

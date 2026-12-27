@@ -1160,8 +1160,14 @@ enum WindowsMCPToolRegistry {
             ),
             tool(
                 .desktopObserve,
-                "Capture the current remote framebuffer as image/png with frameId, raw pixel dimensions, and stateRevision metadata.",
-                properties: commonProperties,
+                "Capture the current remote framebuffer as image/png with frameId, pixel dimensions, and stateRevision metadata. Companion desktop defaults to scaling wide images down to maxWidth=1280 for faster AI vision processing and automatically maps jts_desktop_action coordinates back to native pixels; pass maxWidth=0 for native 1:1 resolution.",
+                properties: commonProperties.merging([
+                    "maxWidth": integerSchema(
+                        "Optional maximum screenshot width in pixels on Companion desktop. Omit for default (1280), pass 0 for native 1:1 resolution, or pass 320–7680 to cap width proportionally.",
+                        minimum: 0,
+                        maximum: 7_680
+                    ),
+                ]) { _, new in new },
                 required: ["targetId", "sessionId"]
             ),
             tool(
@@ -1180,7 +1186,7 @@ enum WindowsMCPToolRegistry {
             ),
             tool(
                 .desktopAction,
-                "Perform a semantic UI Automation action or a frame-bound raw keyboard/mouse action. Coordinate actions require expectedFrameId and raw remote framebuffer coordinates.",
+                "Perform a semantic UI Automation action or a frame-bound raw keyboard/mouse action. Coordinate actions require expectedFrameId and x/y coordinates matching the pixelWidth/pixelHeight returned by jts_desktop_observe (automatically mapped to native screen coordinates when scaled).",
                 properties: commonProperties.merging([
                     "action": stringEnumSchema(DesktopActionKind.allCases.map(\.rawValue) + ["fillCredential"], "Desktop action kind. fillCredential is available only through the native Companion desktop."),
                     "credentialRef": stringSchema("Target-bound encrypted-vault credential reference returned in desktop status; never a password."),

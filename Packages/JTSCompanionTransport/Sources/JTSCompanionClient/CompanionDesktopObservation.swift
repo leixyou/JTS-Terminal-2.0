@@ -23,9 +23,11 @@ public struct CompanionDesktopObservation: Equatable, Sendable {
         originX = Int(value.body["originX"]?.integerValue ?? 0); originY = Int(value.body["originY"]?.integerValue ?? 0)
         capturedAt = date; receivedAt = now; self.codec = codec; self.bytes = bytes
     }
+    public static let maximumActionableAge: TimeInterval = 30
+
     public func requireFresh(generation: UUID, sessionID: Int, now: Date = Date()) throws {
         guard self.generation == generation, self.sessionID == sessionID else { throw CompanionDesktopError.sessionChanged }
-        guard (0...10).contains(now.timeIntervalSince(receivedAt)) else { throw CompanionDesktopError.staleObservation }
+        guard (0...Self.maximumActionableAge).contains(now.timeIntervalSince(receivedAt)) else { throw CompanionDesktopError.staleObservation }
     }
     private static let dateLock = NSLock()
     private static let fractionalISOFormatter: ISO8601DateFormatter = {

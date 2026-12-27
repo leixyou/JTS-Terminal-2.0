@@ -30,6 +30,7 @@ final class DesktopWireTests: XCTestCase {
         let observed = try CompanionDesktopObservation(value, now: now)
         XCTAssertEqual(observed.originX, -1920)
         try observed.requireFresh(generation: generation, sessionID: 4, now: now)
+        try observed.requireFresh(generation: generation, sessionID: 4, now: now.addingTimeInterval(29))
         XCTAssertThrowsError(try observed.requireFresh(generation: UUID(), sessionID: 4, now: now))
         XCTAssertThrowsError(try observed.requireFresh(generation: generation, sessionID: 5, now: now))
         XCTAssertThrowsError(try observed.requireFresh(generation: generation, sessionID: 4, now: now.addingTimeInterval(31)))
