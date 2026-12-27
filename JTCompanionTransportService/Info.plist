@@ -10,8 +10,12 @@
     <key>CFBundlePackageType</key><string>XPC!</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_jts-direct._tcp</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>JTS Terminal connects to explicitly approved Companion devices and relay addresses. This transport service does not discover devices, scan networks or open listening ports.</string>
+    <string>JTS Terminal 需要在本地网络发现并直连你的 Windows / Mac Companion 设备。</string>
     <!-- The relay carrier requires HTTPS/WSS and uses its dedicated trust delegate;
          pinned mutual TLS authenticates endpoints inside the carrier. -->
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>

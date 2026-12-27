@@ -55,11 +55,30 @@ public enum DirectEnrollmentWire {
                                          controllerDeviceID: String, controllerName: String,
                                          pairingID: String, grantID: String, fileGrantID: String,
                                          rdpGrantID: String, allowWindows10TLS12: Bool) -> Data {
-        Data([
-            "jts-direct-enroll-v1", "1", invitationID, companionDeviceID, controllerDeviceID,
-            controllerName, pairingID, grantID, fileGrantID, rdpGrantID,
-            allowWindows10TLS12 ? "1" : "0"
-        ].joined(separator: "\n").utf8)
+        DirectDiscoveryWire.requestTranscript(
+            invitationID: invitationID, companionDeviceID: companionDeviceID,
+            controllerDeviceID: controllerDeviceID, controllerName: controllerName,
+            pairingID: pairingID, grantID: grantID, fileGrantID: fileGrantID,
+            rdpGrantID: rdpGrantID, allowWindows10TLS12: allowWindows10TLS12
+        )
+    }
+
+    public static func discoverySecret(companionDeviceID: String, invitationID: UUID) throws -> Data {
+        do {
+            return try DirectDiscoveryWire.discoverySecret(companionDeviceID: companionDeviceID, invitationID: invitationID)
+        } catch {
+            throw CompanionTransportError.invalidBinding
+        }
+    }
+
+    public static func sasCode(companionSpkiBase64: String,
+                               controllerSpkiBase64: String,
+                               requestTranscript: Data) -> String {
+        DirectDiscoveryWire.sasCode(
+            companionSpkiBase64: companionSpkiBase64,
+            controllerSpkiBase64: controllerSpkiBase64,
+            requestTranscript: requestTranscript
+        )
     }
 
     public static func ackTranscript(invitationID: String, companionDeviceID: String,

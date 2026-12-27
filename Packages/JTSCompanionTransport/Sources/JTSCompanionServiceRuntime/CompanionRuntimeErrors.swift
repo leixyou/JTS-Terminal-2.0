@@ -19,6 +19,10 @@ enum CompanionRuntimeErrors: Error {
         case CompanionTransportError.invalidIdentity: return "IDENTITY_REJECTED"
         case CompanionTransportError.remote: return "RELAY_REJECTED"
         case CompanionControlError.timedOut: return "REQUEST_TIMED_OUT"
+        case CompanionTransportError.localNetworkDenied: return "DIRECT_LOCAL_NETWORK_DENIED"
+        case CompanionTransportError.lanConnectTimedOut: return "DIRECT_LAN_CONNECT_TIMED_OUT"
+        case CompanionTransportError.lanHostUnreachable: return "DIRECT_LAN_HOST_UNREACHABLE"
+        case CompanionTransportError.connectionRefused: return "DIRECT_CONNECTION_REFUSED"
         case CompanionTransportError.connectionClosed: return "CONNECTION_CLOSED"
         default: return "REQUEST_FAILED"
         }

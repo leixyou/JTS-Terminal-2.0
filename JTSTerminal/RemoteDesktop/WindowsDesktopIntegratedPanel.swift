@@ -436,12 +436,21 @@ struct WindowsDesktopIntegratedPanel: View {
                     .foregroundStyle(palette.secondaryText)
             }
         case .awaitingApproval:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(t("Waiting for you to click “Approve this Mac” in Windows Companion…",
-                       "等待你在 Windows Companion 上点击「允许此电脑」…"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.amber)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(t("Verify 6-digit code on Windows desktop and click “Approve”:",
+                           "请核对 Windows 桌面弹出的 6 位数字是否一致，并在 Windows 端点击「批准」："))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.amber)
+                }
+                if let sas = directEnrollment.sasCode {
+                    Text(sas)
+                        .font(.system(size: 20, weight: .bold, design: .monospaced))
+                        .tracking(2.0)
+                        .foregroundStyle(palette.humanAccent)
+                        .textSelection(.enabled)
+                }
             }
         case .verifyingControl:
             HStack(spacing: 8) {
@@ -466,11 +475,24 @@ struct WindowsDesktopIntegratedPanel: View {
                 .font(.system(size: 12))
                 .foregroundStyle(palette.amber)
         case .failed(let code):
-            Label(t("Direct pairing failed (\(code)). Check that Windows is reachable on the LAN and try again.",
-                    "局域网配对失败（\(code)）。请确认局域网可达且 Windows 已开启直连监听。"),
-                  systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(palette.rose)
+            let diag = CompanionDirectEnrollmentModel.failureDiagnostic(
+                forCode: code,
+                host: directEnrollment.activeInvitation?.host,
+                port: directEnrollment.activeInvitation?.port,
+                language: language
+            )
+            VStack(alignment: .leading, spacing: 6) {
+                Label("\(diag.title): \(diag.detail)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.rose)
+                    .fixedSize(horizontal: false, vertical: true)
+                if diag.suggestLocalNetworkSettings {
+                    Button(t("Open Local Network Settings…", "打开「本地网络」设置…")) {
+                        _ = RDPLocalNetworkSystemSettings.open()
+                    }
+                    .buttonStyle(ObsidianButtonStyle(tone: .humanAccent, compact: true))
+                }
+            }
         }
     }
 

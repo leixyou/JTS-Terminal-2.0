@@ -114,6 +114,357 @@ public struct DirectPairingInvitation: Codable, Equatable, Sendable, CustomStrin
             + String(repeating: "=", count: (4 - value.utf8.count % 4) % 4)
         return Data(base64Encoded: padded)
     }
+
+    /// Creates a short-lived LAN direct pairing invitation for an mDNS-discovered Windows Companion
+    /// using the deterministic `jts-direct-discovery-v1` HMAC secret derivation so 100% of the
+    /// existing `CompanionIPCDirectEnroll` + XPC pinned-TLS transport pipeline is reused cleanly.
+    public static func forDiscovery(target: DiscoveredWindowsCompanion,
+                                    invitationID: UUID = UUID(),
+                                    now: Date = Date(),
+                                    ttlSeconds: Int64 = DirectDiscoveryWire.defaultInvitationTTLSeconds) throws -> DirectPairingInvitation {
+        guard ttlSeconds > 0 else { throw CompanionIPCError.invalidPayload }
+        let secret = try DirectDiscoveryWire.discoverySecret(
+            companionDeviceID: target.companionDeviceId,
+            invitationID: invitationID
+        )
+        let nowSeconds = Int64(now.timeIntervalSince1970)
+        guard nowSeconds > 0, nowSeconds <= 253_402_300_799 - ttlSeconds else {
+            throw CompanionIPCError.invalidPayload
+        }
+        return try DirectPairingInvitation(
+            version: 1,
+            name: target.name,
+            host: target.host,
+            port: target.port,
+            companionDeviceId: target.companionDeviceId,
+            companionSpkiBase64: target.companionSpkiBase64,
+            invitationId: invitationID.uuidString.lowercased(),
+            secretBase64: secret.base64EncodedString(),
+            expiresAtUnixSeconds: nowSeconds + ttlSeconds,
+            allowWindows10TLS12: target.allowWindows10TLS12
+        )
+    }
+}
+
+/// Verified Windows Companion endpoint discovered over Bonjour/mDNS (`_jts-direct._tcp.local.`).
+/// Always guarantees `SHA256(DER(companionSPKI)) == companionDeviceId` and a `DirectEndpoint`-valid `host:port`.
+public struct DiscoveredWindowsCompanion: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String { companionDeviceId }
+    public let name: String
+    public let host: String
+    public let port: UInt16
+    public let companionDeviceId: String
+    public let companionSpkiBase64: String
+    public let allowWindows10TLS12: Bool
+
+    public var companionSPKI: Data { Data(base64Encoded: companionSpkiBase64) ?? Data() }
+    public var directURL: String { (try? CompanionIPCOpen.directURL(host: host, port: port)) ?? "" }
+
+    public var compactFingerprint: String {
+        guard companionDeviceId.count == 64 else { return companionDeviceId }
+        let head1 = companionDeviceId.prefix(4)
+        let head2 = companionDeviceId.dropFirst(4).prefix(4)
+        let tail1 = companionDeviceId.dropLast(4).suffix(4)
+        let tail2 = companionDeviceId.suffix(4)
+        return "\(head1):\(head2) … \(tail1):\(tail2)"
+    }
+
+    public init(name: String, host: String, port: UInt16,
+                companionDeviceId: String, companionSpkiBase64: String,
+                allowWindows10TLS12: Bool,
+                allowLoopback: Bool = false) throws {
+        let validated = try DirectDiscoveryWire.validateTXT([
+            "v": "1",
+            "id": companionDeviceId,
+            "spki": companionSpkiBase64,
+            "name": name,
+            "port": String(port),
+            "tls12": allowWindows10TLS12 ? "1" : "0"
+        ])
+        guard let normalizedHost = DirectDiscoveryWire.selectPreferredEndpointHost(
+            ipv4Candidates: DirectDiscoveryWire.parseIPv4Octets(host) != nil ? [host] : [],
+            hostnameFallback: DirectDiscoveryWire.parseIPv4Octets(host) == nil ? host : nil,
+            port: validated.port,
+            allowLoopback: allowLoopback
+        ) else {
+            throw CompanionIPCError.invalidPayload
+        }
+        self.name = validated.name
+        self.host = normalizedHost
+        self.port = validated.port
+        self.companionDeviceId = validated.companionDeviceId
+        self.companionSpkiBase64 = validated.companionSpkiBase64
+        self.allowWindows10TLS12 = validated.allowWindows10TLS12
+    }
+}
+
+/// Cross-platform wire and cryptographic helpers for Zero-Paste mDNS discovery (`_jts-direct._tcp.local.`),
+/// `jts-direct-discovery-v1` enrollment key derivation, and `jts-direct-sas-v1` 6-digit SAS verification codes.
+public enum DirectDiscoveryWire {
+    public static let bonjourServiceType = "_jts-direct._tcp"
+    public static let bonjourDomain = "local."
+    public static let discoveryDomain = "jts-direct-discovery-v1"
+    public static let sasDomain = "jts-direct-sas-v1"
+    public static let defaultInvitationTTLSeconds: Int64 = 120
+
+    public struct ValidatedTXT: Equatable, Sendable {
+        public let name: String
+        public let port: UInt16
+        public let companionDeviceId: String
+        public let companionSpkiBase64: String
+        public let companionSPKI: Data
+        public let allowWindows10TLS12: Bool
+    }
+
+    /// Parses RFC 6763 length-prefixed DNS-SD TXT RDATA (`[len][key=value]...`) into lowercase-keyed UTF-8 strings.
+    public static func parseTXTRecordBytes(_ raw: Data) -> [String: String] {
+        var result: [String: String] = [:]
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            let entryLength = Int(raw[index])
+            index = raw.index(after: index)
+            guard entryLength <= raw.distance(from: index, to: raw.endIndex) else { break }
+            if entryLength > 0 {
+                let slice = raw[index..<raw.index(index, offsetBy: entryLength)]
+                if let eqIndex = slice.firstIndex(of: 0x3D) { // '='
+                    let keySlice = slice[slice.startIndex..<eqIndex]
+                    let valueSlice = slice[slice.index(after: eqIndex)..<slice.endIndex]
+                    if !keySlice.isEmpty,
+                       let key = String(bytes: keySlice, encoding: .utf8)?.lowercased(),
+                       let value = String(bytes: valueSlice, encoding: .utf8),
+                       result[key] == nil {
+                        result[key] = value
+                    }
+                }
+            }
+            index = raw.index(index, offsetBy: entryLength)
+        }
+        return result
+    }
+
+    /// Validates the 6 mDNS TXT keys emitted by Windows (`v`, `id`, `spki`, `name`, `port`, `tls12`)
+    /// and verifies `SHA256(DER(spki)) == id` before any device can surface in UI.
+    public static func validateTXT(_ rawTXT: [String: String],
+                                   excludingDeviceID: String? = nil) throws -> ValidatedTXT {
+        var txt: [String: String] = [:]
+        txt.reserveCapacity(rawTXT.count)
+        for (k, v) in rawTXT {
+            let lower = k.lowercased()
+            if txt[lower] == nil { txt[lower] = v }
+        }
+        guard txt["v"] == "1",
+              let id = txt["id"],
+              isLowercaseHex64(id),
+              id != excludingDeviceID?.lowercased(),
+              let spkiBase64 = txt["spki"],
+              let spki = Data(base64Encoded: spkiBase64),
+              spki.base64EncodedString() == spkiBase64,
+              spki.count <= 512,
+              let publicKey = try? P256.Signing.PublicKey(derRepresentation: spki),
+              publicKey.derRepresentation == spki else {
+            throw CompanionIPCError.invalidPayload
+        }
+        let computedID = sha256HexLower(spki)
+        guard computedID == id else {
+            throw CompanionIPCError.invalidPayload
+        }
+        guard let rawName = txt["name"] else { throw CompanionIPCError.invalidPayload }
+        let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...63).contains(trimmedName.utf8.count),
+              !trimmedName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw CompanionIPCError.invalidPayload
+        }
+        guard let rawPort = txt["port"],
+              !rawPort.isEmpty,
+              rawPort.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = UInt16(rawPort),
+              port >= 1 else {
+            throw CompanionIPCError.invalidPayload
+        }
+        guard let rawTLS12 = txt["tls12"], rawTLS12 == "0" || rawTLS12 == "1" else {
+            throw CompanionIPCError.invalidPayload
+        }
+        return ValidatedTXT(
+            name: trimmedName,
+            port: port,
+            companionDeviceId: id,
+            companionSpkiBase64: spkiBase64,
+            companionSPKI: spki,
+            allowWindows10TLS12: rawTLS12 == "1"
+        )
+    }
+
+    /// Resolves and validates a discovered endpoint host for `DirectEndpoint`, strictly preferring
+    /// resolved private-LAN IPv4 literals (e.g. `192.168.8.198`) over `.local` mDNS hostnames so the
+    /// sandboxed XPC service connects directly over TCP without mDNS resolution delays.
+    public static func selectPreferredEndpointHost(ipv4Candidates: [String],
+                                                   hostnameFallback: String?,
+                                                   port: UInt16,
+                                                   allowLoopback: Bool = false) -> String? {
+        guard port >= 1 else { return nil }
+        var bestIPv4: (host: String, rank: Int)? = nil
+        for raw in ipv4Candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let octets = parseIPv4Octets(trimmed),
+                  let rank = usableLanIPv4Rank(octets, allowLoopback: allowLoopback) else {
+                continue
+            }
+            let canonicalIPv4 = "\(octets[0]).\(octets[1]).\(octets[2]).\(octets[3])"
+            guard (try? CompanionIPCOpen.directURL(host: canonicalIPv4, port: port)) != nil else {
+                continue
+            }
+            if bestIPv4 == nil || rank < bestIPv4!.rank {
+                bestIPv4 = (canonicalIPv4, rank)
+            }
+        }
+        if let bestIPv4 {
+            return bestIPv4.host
+        }
+        if let hostnameFallback {
+            var cleaned = hostnameFallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            while cleaned.hasSuffix(".") {
+                cleaned.removeLast()
+            }
+            cleaned = cleaned.lowercased()
+            if cleaned != "localhost" || allowLoopback {
+                guard !cleaned.isEmpty,
+                      let url = try? CompanionIPCOpen.directURL(host: cleaned, port: port),
+                      let parsed = try? CompanionIPCOpen.parseDirectEndpoint(url) else {
+                    return nil
+                }
+                return parsed.host
+            }
+        }
+        return nil
+    }
+
+    /// Builds a validated `DiscoveredWindowsCompanion` from TXT records and resolved address/hostname candidates.
+    public static func buildDiscoveredCompanion(txt: [String: String],
+                                                ipv4Candidates: [String],
+                                                hostnameFallback: String?,
+                                                srvPort: UInt16? = nil,
+                                                excludingDeviceID: String? = nil) throws -> DiscoveredWindowsCompanion {
+        let validated = try validateTXT(txt, excludingDeviceID: excludingDeviceID)
+        if let srvPort, srvPort > 0, srvPort != validated.port {
+            throw CompanionIPCError.invalidPayload
+        }
+        guard let host = selectPreferredEndpointHost(
+            ipv4Candidates: ipv4Candidates,
+            hostnameFallback: hostnameFallback,
+            port: validated.port
+        ) else {
+            throw CompanionIPCError.invalidPayload
+        }
+        return try DiscoveredWindowsCompanion(
+            name: validated.name,
+            host: host,
+            port: validated.port,
+            companionDeviceId: validated.companionDeviceId,
+            companionSpkiBase64: validated.companionSpkiBase64,
+            allowWindows10TLS12: validated.allowWindows10TLS12
+        )
+    }
+
+    /// Returns true if `host` targets a non-loopback private RFC1918 LAN IP, link-local address, ULA, or `.local` mDNS host.
+    public static func isPrivateLanOrLocalHost(_ host: String) -> Bool {
+        var cleaned = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
+            cleaned = String(cleaned.dropFirst().dropLast())
+        }
+        while cleaned.hasSuffix(".") {
+            cleaned.removeLast()
+        }
+        guard !cleaned.isEmpty, cleaned != "localhost", cleaned != "::1" else { return false }
+        if let octets = parseIPv4Octets(cleaned) {
+            if octets[0] == 10 { return true }
+            if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
+            if octets[0] == 192 && octets[1] == 168 { return true }
+            if octets[0] == 169 && octets[1] == 254 { return true }
+            return false
+        }
+        if cleaned.hasSuffix(".local") { return true }
+        if cleaned.hasPrefix("fe80:") || cleaned.hasPrefix("fc") || cleaned.hasPrefix("fd") {
+            return cleaned.contains(":")
+        }
+        return false
+    }
+
+    public static func parseIPv4Octets(_ value: String) -> [UInt8]? {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3,
+                  part.utf8.allSatisfy({ (48...57).contains($0) }),
+                  !(part.count > 1 && part.first == "0"),
+                  let byte = UInt8(part) else {
+                return nil
+            }
+            octets.append(byte)
+        }
+        return octets
+    }
+
+    private static func usableLanIPv4Rank(_ octets: [UInt8], allowLoopback: Bool = false) -> Int? {
+        guard octets.count == 4 else { return nil }
+        let a = octets[0], b = octets[1]
+        if a == 127 { return allowLoopback ? 3 : nil }
+        // Reject unspecified (0.0.0.0/8), multicast (224.0.0.0/4), reserved/broadcast (240.0.0.0/4)
+        if a == 0 || a >= 224 { return nil }
+        // Rank 0: RFC1918 private LAN (192.168/16, 10/8, 172.16/12)
+        if (a == 192 && b == 168) || a == 10 || (a == 172 && (16...31).contains(b)) { return 0 }
+        // Rank 1: CGNAT / Tailscale / ZeroTier (100.64.0.0/10) or other routable unicast LAN
+        if !(a == 169 && b == 254) { return 1 }
+        // Rank 2: IPv4 link-local APIPA (169.254.0.0/16)
+        return 2
+    }
+
+    /// Deterministic 32-byte discovery enrollment HMAC secret:
+    /// `SHA256("jts-direct-discovery-v1\n<companionDeviceId>\n<lowercase-invitationId>")`
+    public static func discoverySecret(companionDeviceID: String, invitationID: UUID) throws -> Data {
+        guard isLowercaseHex64(companionDeviceID) else {
+            throw CompanionIPCError.invalidPayload
+        }
+        try CompanionIPCPayloadValidation.id(invitationID)
+        let normalizedInvitationID = invitationID.uuidString.lowercased()
+        let input = Data("\(discoveryDomain)\n\(companionDeviceID)\n\(normalizedInvitationID)".utf8)
+        return Data(SHA256.hash(data: input))
+    }
+
+    /// Canonical 11-line UTF-8 enrollment request transcript (no trailing newline).
+    public static func requestTranscript(invitationID: String, companionDeviceID: String,
+                                         controllerDeviceID: String, controllerName: String,
+                                         pairingID: String, grantID: String, fileGrantID: String,
+                                         rdpGrantID: String, allowWindows10TLS12: Bool) -> Data {
+        Data([
+            "jts-direct-enroll-v1", "1", invitationID, companionDeviceID, controllerDeviceID,
+            controllerName, pairingID, grantID, fileGrantID, rdpGrantID,
+            allowWindows10TLS12 ? "1" : "0"
+        ].joined(separator: "\n").utf8)
+    }
+
+    /// Deterministic 6-digit SAS verification code (`"XXX YYY"`):
+    /// `SHA256("jts-direct-sas-v1\n<companionSpkiBase64>\n<controllerSpkiBase64>\n<requestTranscript>")`
+    /// -> `BE_UInt32(digest[0..<4]) % 1_000_000` -> `"%03u %03u"`.
+    public static func sasCode(companionSpkiBase64: String,
+                               controllerSpkiBase64: String,
+                               requestTranscript: Data) -> String {
+        let requestTranscriptString = String(decoding: requestTranscript, as: UTF8.self)
+        let sasInput = Data("\(sasDomain)\n\(companionSpkiBase64)\n\(controllerSpkiBase64)\n\(requestTranscriptString)".utf8)
+        let digest = Array(SHA256.hash(data: sasInput))
+        let word = (UInt32(digest[0]) << 24) | (UInt32(digest[1]) << 16) | (UInt32(digest[2]) << 8) | UInt32(digest[3])
+        let codeInt = word % 1_000_000
+        return String(format: "%03u %03u", codeInt / 1000, codeInt % 1000)
+    }
+
+    public static func sha256HexLower(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func isLowercaseHex64(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
 }
 
 /// Request sent to the sandboxed XPC helper to perform one direct LAN enrollment poll over pinned TLS.
@@ -168,6 +519,40 @@ public struct CompanionIPCDirectEnroll: CompanionIPCPayload {
         guard Set([pairingID, grantID, fileGrantID, rdpGrantID]).count == 4 else {
             throw CompanionIPCError.invalidPayload
         }
+    }
+
+    /// Computes the deterministic 6-digit SAS numeric verification code (`"XXX YYY"`) matching the exact
+    /// enrollment wire transcript sent by `DirectEnrollmentClient.poll` to Windows Companion.
+    public func sasCode() throws -> String {
+        try validate()
+        guard let controllerKey = try? P256.Signing.PrivateKey(rawRepresentation: privateKey),
+              controllerKey.rawRepresentation == privateKey,
+              let companionKey = try? P256.Signing.PublicKey(derRepresentation: companionSPKI),
+              companionKey.derRepresentation == companionSPKI else {
+            throw CompanionIPCError.invalidPayload
+        }
+        let controllerSPKI = controllerKey.publicKey.derRepresentation
+        let controllerDeviceID = DirectDiscoveryWire.sha256HexLower(controllerSPKI)
+        let companionDeviceID = DirectDiscoveryWire.sha256HexLower(companionSPKI)
+        guard companionDeviceID != controllerDeviceID else {
+            throw CompanionIPCError.invalidPayload
+        }
+        let transcript = DirectDiscoveryWire.requestTranscript(
+            invitationID: invitationID.uuidString.lowercased(),
+            companionDeviceID: companionDeviceID,
+            controllerDeviceID: controllerDeviceID,
+            controllerName: controllerName.trimmingCharacters(in: .whitespacesAndNewlines),
+            pairingID: pairingID.uuidString.lowercased(),
+            grantID: grantID.uuidString.lowercased(),
+            fileGrantID: fileGrantID.uuidString.lowercased(),
+            rdpGrantID: rdpGrantID.uuidString.lowercased(),
+            allowWindows10TLS12: allowWindows10TLS12
+        )
+        return DirectDiscoveryWire.sasCode(
+            companionSpkiBase64: companionSPKI.base64EncodedString(),
+            controllerSpkiBase64: controllerSPKI.base64EncodedString(),
+            requestTranscript: transcript
+        )
     }
 }
 

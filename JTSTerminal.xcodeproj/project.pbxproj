@@ -1356,7 +1356,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "JTS Terminal";
 				INFOPLIST_KEY_CFBundleName = "JTS Terminal";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to the SSH servers, Windows RDP and Mac desktops, and relay stations you explicitly configure. It does not browse or scan the local network. User-started SSH tunnels and Screen Sharing loopback bridges listen only on loopback or explicitly configured addresses.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal 需要在本地网络发现并直连你的 Windows / Mac Companion 设备。";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 JTS Terminal. All rights reserved.";
 				JTS_RDP2_APP_ENTITLEMENTS = JTSTerminal/JTSTerminal.entitlements;
 				JTS_REQUIRE_WINDOWS_COMPANION_INSTALLER = 0;
@@ -1401,7 +1401,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "JTS Terminal";
 				INFOPLIST_KEY_CFBundleName = "JTS Terminal";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal connects only to the SSH servers, Windows RDP and Mac desktops, and relay stations you explicitly configure. It does not browse or scan the local network. User-started SSH tunnels and Screen Sharing loopback bridges listen only on loopback or explicitly configured addresses.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "JTS Terminal 需要在本地网络发现并直连你的 Windows / Mac Companion 设备。";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 JTS Terminal. All rights reserved.";
 				JTS_RDP2_APP_ENTITLEMENTS = JTSTerminal/JTSTerminal.entitlements;
 				JTS_REQUIRE_WINDOWS_COMPANION_INSTALLER = 0;

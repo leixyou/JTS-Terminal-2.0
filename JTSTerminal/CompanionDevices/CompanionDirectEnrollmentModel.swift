@@ -1,15 +1,18 @@
 #if ENABLE_RDP_2
 import Foundation
-import Observation
-import RemoteDesktopCore
 import JTSCompanionClient
 import JTSCompanionDevices
 import JTSCompanionIPC
+import JTSRelayEnrollment
+import Observation
+import RemoteDesktopCore
 
-/// Unified parser for LAN direct pairing codes (`jtswin://pair/...` and `jtsmac://pair/...`).
+/// Unified parser for LAN direct pairing codes (`jtswin://pair/...`, `jtsmac://pair/...`)
+/// and Relay enrollment access codes (`jts-pair://enroll?...`).
 nonisolated enum UnifiedCompanionInvitation: Equatable, Sendable {
     case windowsDirect(DirectPairingInvitation)
     case macDirect(DesktopPairingInvitation)
+    case relayAccessCode(relayOrigin: String, invitationID: String)
 
     static func parse(_ raw: String, now: Date = Date()) -> UnifiedCompanionInvitation? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -21,12 +24,25 @@ nonisolated enum UnifiedCompanionInvitation: Equatable, Sendable {
                   (try? invite.validate(now: now)) != nil else { return nil }
             return .macDirect(invite)
         }
+        if trimmed.hasPrefix("jts-pair://enroll?") {
+            guard let code = try? EnrollmentCode(trimmed) else { return nil }
+            return .relayAccessCode(relayOrigin: code.relayOrigin, invitationID: code.invitationId)
+        }
         return nil
     }
 }
 
-/// Manages direct LAN pairing against Windows Companion (`jtswin://pair/...`) via the sandboxed XPC transport helper.
-/// Zero relay required; polls idempotently until the Windows operator approves or rejects.
+///Localized diagnostic descriptor surfaced when direct LAN pairing fails (e.g. macOS Local Network privacy or Clash/Surge TUN).
+nonisolated struct DirectLanFailureDiagnostic: Equatable, Sendable {
+    let title: String
+    let detail: String
+    let code: String
+    let suggestLocalNetworkSettings: Bool
+}
+
+/// Manages direct LAN pairing against Windows Companion (both Zero-Paste mDNS discovery and manual `jtswin://pair/...`)
+/// via the sandboxed XPC transport helper. Exposes the deterministic 6-digit SAS verification code (`jts-direct-sas-v1`)
+/// immediately while polling for local Windows desktop approval.
 @Observable @MainActor
 final class CompanionDirectEnrollmentModel {
     static let shared = CompanionDirectEnrollmentModel()
@@ -44,6 +60,8 @@ final class CompanionDirectEnrollmentModel {
 
     private(set) var phase: Phase = .idle
     private(set) var activeInvitation: DirectPairingInvitation?
+    private(set) var sasCode: String?
+    private(set) var isDiscoveryInitiated = false
     private(set) var statusDetail: String?
     private var pollingTask: Task<Void, Never>?
     private let devices: CompanionDevicesModel
@@ -65,6 +83,8 @@ final class CompanionDirectEnrollmentModel {
         pollingTask?.cancel()
         pollingTask = nil
         activeInvitation = nil
+        sasCode = nil
+        isDiscoveryInitiated = false
         phase = .idle
         statusDetail = nil
     }
@@ -73,17 +93,43 @@ final class CompanionDirectEnrollmentModel {
         pollingTask?.cancel()
         pollingTask = nil
         if isBusy {
+            sasCode = nil
             phase = .idle
             statusDetail = nil
         }
     }
 
+    /// Initiates Zero-Paste pairing for a Bonjour/mDNS-discovered Windows Companion using `jts-direct-discovery-v1`.
+    func startDiscoveryPairing(target: DiscoveredWindowsCompanion,
+                               targetID: UUID? = nil,
+                               targetBinding: String? = nil,
+                               authorize: @escaping CompanionDevicesModel.MCPAuthorityCheck = {}) {
+        do {
+            let invitation = try DirectPairingInvitation.forDiscovery(target: target)
+            startPairing(
+                invitation: invitation,
+                isDiscovery: true,
+                targetID: targetID,
+                targetBinding: targetBinding,
+                authorize: authorize
+            )
+        } catch {
+            activeInvitation = nil
+            sasCode = nil
+            isDiscoveryInitiated = true
+            phase = .failed(Self.safeErrorCode(error, targetHost: target.host))
+        }
+    }
+
     func startPairing(invitation: DirectPairingInvitation,
+                      isDiscovery: Bool = false,
                       targetID: UUID? = nil,
                       targetBinding: String? = nil,
                       authorize: @escaping CompanionDevicesModel.MCPAuthorityCheck = {}) {
         pollingTask?.cancel()
         activeInvitation = invitation
+        sasCode = nil
+        isDiscoveryInitiated = isDiscovery
         phase = .requesting
         statusDetail = nil
 
@@ -91,7 +137,7 @@ final class CompanionDirectEnrollmentModel {
         let grantID = UUID()
         let fileGrantID = UUID()
         let rdpGrantID = UUID()
-        let controllerName = Host.current().localizedName ?? "Mac"
+        let controllerName = Self.sanitizedControllerName(Host.current().localizedName)
 
         pollingTask = Task { [weak self] in
             guard let self else { return }
@@ -101,6 +147,9 @@ final class CompanionDirectEnrollmentModel {
                     invitation: invitation, controllerName: controllerName,
                     pairingID: pairingID, grantID: grantID, fileGrantID: fileGrantID, rdpGrantID: rdpGrantID
                 )
+                let computedSAS = try request.sasCode()
+                self.sasCode = computedSAS
+
                 while !Task.isCancelled {
                     try authorize()
                     let client = CompanionTransportClient()
@@ -108,6 +157,7 @@ final class CompanionDirectEnrollmentModel {
                     try Task.checkCancellation()
                     switch reply.status {
                     case "pending":
+                        self.sasCode = computedSAS
                         self.phase = .awaitingApproval
                         try await Task.sleep(for: .seconds(2))
                     case "rejected":
@@ -147,15 +197,138 @@ final class CompanionDirectEnrollmentModel {
                     }
                 }
             } catch is CancellationError {
-                if self.isBusy { self.phase = .idle }
+                if self.isBusy {
+                    self.sasCode = nil
+                    self.phase = .idle
+                }
             } catch {
-                self.phase = .failed(Self.safeErrorCode(error))
+                self.phase = .failed(Self.safeErrorCode(error, targetHost: invitation.host))
             }
         }
     }
 
-    private static func safeErrorCode(_ error: Error) -> String {
-        if case CompanionClientError.remote(let code) = error { return code }
+    func failureDiagnostic(language: AppLanguage) -> DirectLanFailureDiagnostic? {
+        guard case .failed(let code) = phase else { return nil }
+        return Self.failureDiagnostic(
+            forCode: code,
+            host: activeInvitation?.host,
+            port: activeInvitation?.port,
+            language: language
+        )
+    }
+
+    static func failureDiagnostic(forCode code: String,
+                                  host: String?,
+                                  port: UInt16?,
+                                  language: AppLanguage) -> DirectLanFailureDiagnostic {
+        let isPrivateLan = host.map(DirectDiscoveryWire.isPrivateLanOrLocalHost) ?? true
+        let endpointText: String = {
+            if let host, let port { return " (\(host):\(port))" }
+            if let host { return " (\(host))" }
+            return ""
+        }()
+
+        switch code {
+        case "DIRECT_LOCAL_NETWORK_DENIED",
+             "DIRECT_LAN_CONNECT_TIMED_OUT",
+             "DIRECT_LAN_HOST_UNREACHABLE":
+            return DirectLanFailureDiagnostic(
+                title: language.localized(
+                    "Timed out connecting to LAN device\(endpointText)",
+                    "连接局域网设备超时\(endpointText)"
+                ),
+                detail: language.localized(
+                    "Make sure JTS Terminal is allowed in macOS “System Settings → Privacy & Security → Local Network”, and verify that no Clash / Surge global TUN proxy is hijacking private LAN subnets.",
+                    "连接局域网设备超时：请确认 macOS「系统设置 → 隐私与安全性 → 本地网络」已允许 JTS Terminal，且未开启 Clash/Surge 全局 TUN 劫持局域网网段。"
+                ),
+                code: code,
+                suggestLocalNetworkSettings: true
+            )
+        case "CONNECTION_TIMED_OUT", "CONNECTION_CLOSED" where isPrivateLan:
+            return DirectLanFailureDiagnostic(
+                title: language.localized(
+                    "Could not reach LAN device\(endpointText)",
+                    "连接局域网设备超时或中断\(endpointText)"
+                ),
+                detail: language.localized(
+                    "Make sure JTS Terminal is allowed in macOS “System Settings → Privacy & Security → Local Network”, Windows Companion LAN Direct is running, and no Clash / Surge global TUN proxy is hijacking private LAN subnets.",
+                    "连接局域网设备超时：请确认 macOS「系统设置 → 隐私与安全性 → 本地网络」已允许 JTS Terminal，Windows 端已开启局域网直连，且未开启 Clash/Surge 全局 TUN 劫持局域网网段。"
+                ),
+                code: code,
+                suggestLocalNetworkSettings: true
+            )
+        case "DIRECT_CONNECTION_REFUSED":
+            return DirectLanFailureDiagnostic(
+                title: language.localized(
+                    "Windows host refused TCP connection\(endpointText)",
+                    "Windows 主机拒绝了连接\(endpointText)"
+                ),
+                detail: language.localized(
+                    "The LAN IP is reachable, but the port is closed. Confirm LAN Direct is enabled in Windows Companion and Windows Firewall allows inbound TCP.",
+                    "局域网 IP 可达，但目标端口未监听。请确认 Windows Companion 已启用「局域网直连」并放行对应 TCP 端口。"
+                ),
+                code: code,
+                suggestLocalNetworkSettings: false
+            )
+        case "PEER_IDENTITY_REJECTED", "TLS_HANDSHAKE_FAILED":
+            return DirectLanFailureDiagnostic(
+                title: language.localized(
+                    "Pinned TLS identity check failed",
+                    "固定指纹 TLS 校验未通过"
+                ),
+                detail: language.localized(
+                    "The endpoint certificate did not match the expected Windows Companion SPKI or TLS policy.",
+                    "对端证书指纹与预期的 Windows Companion SPKI 不一致，或 TLS 版本策略不匹配。"
+                ),
+                code: code,
+                suggestLocalNetworkSettings: false
+            )
+        default:
+            return DirectLanFailureDiagnostic(
+                title: language.localized(
+                    "Direct LAN pairing failed",
+                    "局域网直连配对失败"
+                ),
+                detail: language.localized(
+                    "Check that Windows Companion is running on the same LAN and retry (\(code)).",
+                    "请确认 Windows Companion 正在同一局域网运行后重试（\(code)）。"
+                ),
+                code: code,
+                suggestLocalNetworkSettings: isPrivateLan
+            )
+        }
+    }
+
+    nonisolated static func sanitizedControllerName(_ raw: String?) -> String {
+        guard let raw else { return "Mac" }
+        let filteredScalars = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let trimmed = String(String.UnicodeScalarView(filteredScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Mac" }
+        if trimmed.utf8.count <= 128 { return trimmed }
+        var truncated = ""
+        for ch in trimmed {
+            if truncated.utf8.count + String(ch).utf8.count > 128 { break }
+            truncated.append(ch)
+        }
+        let finalName = truncated.trimmingCharacters(in: .whitespacesAndNewlines)
+        return finalName.isEmpty ? "Mac" : finalName
+    }
+
+    private static func safeErrorCode(_ error: Error, targetHost: String?) -> String {
+        if let clientError = error as? CompanionClientError {
+            switch clientError {
+            case .remote(let code):
+                return code
+            case .timedOut:
+                let isPrivateLan = targetHost.map(DirectDiscoveryWire.isPrivateLanOrLocalHost) ?? false
+                return isPrivateLan ? "DIRECT_LAN_CONNECT_TIMED_OUT" : "CONNECTION_TIMED_OUT"
+            case .cancelled:
+                return "REQUEST_CANCELLED"
+            default:
+                break
+            }
+        }
         if let deviceError = error as? CompanionDeviceError { return deviceError.rawValue.uppercased() }
         if let routeError = error as? CompanionTargetRouteError { return "ROUTE_\(routeError)".uppercased() }
         return "DIRECT_PAIRING_FAILED"

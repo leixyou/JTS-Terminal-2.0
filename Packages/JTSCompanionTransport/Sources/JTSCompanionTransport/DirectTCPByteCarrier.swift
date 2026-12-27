@@ -1,4 +1,5 @@
 import Foundation
+import JTSCompanionIPC
 import Network
 
 /// Unauthenticated TCP byte stream carrier over Network.framework for inner pinned TLS.
@@ -29,46 +30,89 @@ public actor DirectTCPByteCarrier: RelayByteCarrier {
         tcp.keepaliveCount = 3
         tcp.connectionTimeout = max(1, Int(timeoutNanoseconds / 1_000_000_000))
         let parameters = NWParameters(tls: nil, tcp: tcp)
+        parameters.prohibitExpensivePaths = false
+        parameters.prohibitConstrainedPaths = false
         parameters.includePeerToPeer = false
+        let isPrivateLanTarget = DirectDiscoveryWire.isPrivateLanOrLocalHost(endpoint.host)
         let queue = DispatchQueue(label: "JTS.DirectTCP.Client.\(UUID().uuidString.prefix(8))")
         let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: parameters)
-        try await startAndWaitReady(connection: connection, queue: queue, timeoutNanoseconds: timeoutNanoseconds)
+        try await startAndWaitReady(
+            connection: connection,
+            queue: queue,
+            timeoutNanoseconds: timeoutNanoseconds,
+            isPrivateLanTarget: isPrivateLanTarget
+        )
         return DirectTCPByteCarrier(acceptedConnection: connection, queue: queue)
     }
 
     public func startAccepted(timeoutNanoseconds: UInt64 = DirectCompanionLimits.connectTimeoutNanoseconds) async throws {
-        try await Self.startAndWaitReady(connection: connection, queue: queue, timeoutNanoseconds: timeoutNanoseconds)
+        try await Self.startAndWaitReady(
+            connection: connection,
+            queue: queue,
+            timeoutNanoseconds: timeoutNanoseconds,
+            isPrivateLanTarget: false
+        )
     }
 
     private static func startAndWaitReady(connection: NWConnection, queue: DispatchQueue,
-                                          timeoutNanoseconds: UInt64) async throws {
+                                          timeoutNanoseconds: UInt64,
+                                          isPrivateLanTarget: Bool) async throws {
+        let pathObserver = LocalNetworkPathTracker()
         try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                         let gate = OnceGate()
+                        connection.pathUpdateHandler = { path in
+                            pathObserver.observe(path)
+                            if path.status == .unsatisfied && path.unsatisfiedReason == .localNetworkDenied,
+                               gate.finish() {
+                                connection.stateUpdateHandler = nil
+                                connection.pathUpdateHandler = nil
+                                connection.cancel()
+                                continuation.resume(throwing: CompanionTransportError.localNetworkDenied)
+                            }
+                        }
                         connection.stateUpdateHandler = { state in
                             switch state {
                             case .ready:
                                 if gate.finish() {
                                     connection.stateUpdateHandler = nil
+                                    connection.pathUpdateHandler = nil
                                     continuation.resume()
                                 }
-                            case .failed:
+                            case .failed(let error):
+                                if let path = connection.currentPath {
+                                    pathObserver.observe(path)
+                                }
                                 if gate.finish() {
                                     connection.stateUpdateHandler = nil
-                                    continuation.resume(throwing: CompanionTransportError.connectionClosed)
+                                    connection.pathUpdateHandler = nil
+                                    continuation.resume(throwing: Self.classifyConnectFailure(
+                                        error,
+                                        localNetworkDenied: pathObserver.sawLocalNetworkDenied,
+                                        isPrivateLanTarget: isPrivateLanTarget
+                                    ))
                                 }
                             case .cancelled:
                                 if gate.finish() {
                                     connection.stateUpdateHandler = nil
+                                    connection.pathUpdateHandler = nil
                                     continuation.resume(throwing: CompanionTransportError.connectionClosed)
                                 }
                             case .waiting(let error):
-                                if Self.isTerminalWaitingError(error), gate.finish() {
+                                if let path = connection.currentPath {
+                                    pathObserver.observe(path)
+                                }
+                                if let terminal = Self.classifyWaitingError(
+                                    error,
+                                    localNetworkDenied: pathObserver.sawLocalNetworkDenied,
+                                    isPrivateLanTarget: isPrivateLanTarget
+                                ), gate.finish() {
                                     connection.stateUpdateHandler = nil
+                                    connection.pathUpdateHandler = nil
                                     connection.cancel()
-                                    continuation.resume(throwing: CompanionTransportError.connectionClosed)
+                                    continuation.resume(throwing: terminal)
                                 }
                             default:
                                 break
@@ -79,22 +123,68 @@ public actor DirectTCPByteCarrier: RelayByteCarrier {
                 }
                 group.addTask {
                     try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    if let path = connection.currentPath {
+                        pathObserver.observe(path)
+                    }
+                    connection.stateUpdateHandler = nil
+                    connection.pathUpdateHandler = nil
                     connection.cancel()
+                    if pathObserver.sawLocalNetworkDenied {
+                        throw CompanionTransportError.localNetworkDenied
+                    }
+                    if isPrivateLanTarget {
+                        throw CompanionTransportError.lanConnectTimedOut
+                    }
                     throw CompanionTransportError.connectionClosed
                 }
                 defer { group.cancelAll() }
                 _ = try await group.next()
             }
         } onCancel: {
+            connection.stateUpdateHandler = nil
+            connection.pathUpdateHandler = nil
             connection.cancel()
         }
     }
 
-    private static func isTerminalWaitingError(_ error: NWError) -> Bool {
-        if case .posix(let code) = error {
-            return code == .ECONNREFUSED || code == .EHOSTUNREACH || code == .ENETUNREACH || code == .EPERM || code == .EACCES
+    private static func classifyWaitingError(_ error: NWError,
+                                             localNetworkDenied: Bool,
+                                             isPrivateLanTarget: Bool) -> CompanionTransportError? {
+        if localNetworkDenied {
+            return .localNetworkDenied
         }
-        return false
+        switch error {
+        case .posix(let code):
+            switch code {
+            case .ECONNREFUSED:
+                return .connectionRefused
+            case .EPERM, .EACCES, .ECANCELED:
+                return .localNetworkDenied
+            case .EHOSTDOWN, .ENETDOWN, .EHOSTUNREACH, .ENETUNREACH, .EADDRNOTAVAIL:
+                return isPrivateLanTarget ? .lanHostUnreachable : .connectionClosed
+            case .ETIMEDOUT:
+                return isPrivateLanTarget ? .lanConnectTimedOut : .connectionClosed
+            default:
+                return nil
+            }
+        case .dns(let dnsError):
+            // kDNSServiceErr_PolicyDenied (-65570) indicates macOS Local Network privacy blocked mDNS/DNS.
+            if dnsError == -65570 {
+                return .localNetworkDenied
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private static func classifyConnectFailure(_ error: NWError,
+                                               localNetworkDenied: Bool,
+                                               isPrivateLanTarget: Bool) -> CompanionTransportError {
+        if let mapped = classifyWaitingError(error, localNetworkDenied: localNetworkDenied, isPrivateLanTarget: isPrivateLanTarget) {
+            return mapped
+        }
+        return isPrivateLanTarget ? .lanHostUnreachable : .connectionClosed
     }
 
     public func read(maximumBytes: Int) async throws -> Data {
@@ -165,7 +255,26 @@ public actor DirectTCPByteCarrier: RelayByteCarrier {
         guard !closed else { return }
         closed = true
         connection.stateUpdateHandler = nil
+        connection.pathUpdateHandler = nil
         connection.cancel()
+    }
+}
+
+private final class LocalNetworkPathTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var denied = false
+
+    var sawLocalNetworkDenied: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return denied
+    }
+
+    func observe(_ path: NWPath) {
+        if path.status == .unsatisfied && path.unsatisfiedReason == .localNetworkDenied {
+            lock.lock()
+            denied = true
+            lock.unlock()
+        }
     }
 }
 

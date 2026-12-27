@@ -9,6 +9,7 @@ public enum CompanionTransportError: Error, Equatable, Sendable {
     case invalidBinding, frameTooLarge, connectionClosed, authenticationRequired
     case unauthorizedDevice, unsupportedLane, alreadyConnected, operationInProgress
     case tlsUnavailable, tlsHandshakeFailed, tlsPeerRejected
+    case localNetworkDenied, lanConnectTimedOut, lanHostUnreachable, connectionRefused
     case remote(String)
 }
 

@@ -76,6 +76,24 @@ Windows generates a short-lived invitation code prefixed with `jtswin://pair/` f
 
 Mac also accepts `jtsmac://pair/...` in the same unified UI modal and routes it exclusively to the isolated Mac Companion desktop stack (never to Windows Companion or MCP).
 
+### 3.1 Zero-Paste mDNS / Bonjour Auto-Discovery (`_jts-direct._tcp.local.`)
+
+When LAN Direct is enabled on Windows Companion, `AuthorityService` advertises an RFC 6762 / RFC 6763 DNS-SD mDNS service on UDP `5353` (`224.0.0.251:5353`) across active private-LAN IPv4 interfaces (`TTL = 120` seconds, `TTL = 0` goodbye on shutdown):
+
+- **Service type**: `_jts-direct._tcp.local.` (also listed under `_services._dns-sd._udp.local.`)
+- **Instance name**: `<instanceLabel>._jts-direct._tcp.local.` (`1..63` UTF-8 bytes, sanitized display name)
+- **SRV record**: priority `0`, weight `0`, port `<uint16 lanPort>` (default `49872`), target `<hostLabel>.local.`
+- **A record**: `<hostLabel>.local.` → 4-byte private-LAN IPv4 address of the advertising interface
+- **TXT record** (exact 6 required key-value entries):
+  1. `v=1`
+  2. `id=<64-lowercase-hex companionDeviceId>`
+  3. `spki=<standard Base64 DER P-256 SPKI>`
+  4. `name=<1..63 UTF-8 trimmed display name>`
+  5. `port=<decimal uint16, 1..65535>`
+  6. `tls12=<"1" if allowWindows10TLS12 else "0">`
+
+Mac (`DirectLanDiscoveryBrowser`) browses `_jts-direct._tcp` in `local.`, resolves `SRV` + `A` records, **cryptographically verifies `SHA256(DER(spki)).hexLower == id` before surfacing any card in UI**, and prefers resolved private-LAN IPv4 literals (e.g. `192.168.8.198`) over `.local` hostnames when constructing `DirectEndpoint` so the sandboxed XPC transport service connects directly over TCP.
+
 ## 4. Direct Enrollment Wire Exchange (Inside `jts-direct-enroll-v1` TLS)
 
 Each message is framed with a 4-byte big-endian `uint32` length prefix (`1..16384` bytes) followed by strict UTF-8 JSON.
@@ -153,6 +171,30 @@ jts-direct-enroll-ack-v1
 
 After verifying `companionSignatureBase64` against the pinned Windows SPKI, Mac saves the Windows device with `directHost`/`directPort` and immediately verifies the bound `control` lane over `jts-direct-v1`.
 
+### 4.3 Discovery-Initiated Enrollment Key Derivation (`jts-direct-discovery-v1`)
+
+Zero-Paste mDNS pairing uses the **exact same** `JTSD` Kind `2` `DirectEnrollPreamble`, `ALPN = jts-direct-enroll-v1`, 12-key `DirectEnrollmentWire.Request`, 11-line `requestTranscript`, and 5-key `DirectEnrollmentWire.Response` with zero wire-frame changes:
+
+1. Mac generates a fresh non-zero lowercase UUID `invitationId` for the pairing attempt (120-second TTL).
+2. Both Mac and Windows deterministically derive the 32-byte `secret` used for `proofHmacBase64 = Base64(HMAC-SHA256(secret, requestTranscript))`:
+   ```text
+   secret = SHA256(UTF8("jts-direct-discovery-v1\n<companionDeviceId>\n<lowercase-invitationId>"))
+   ```
+3. Windows enforces at most **1 active `pending` discovery session at a time** (120-second TTL) to prevent popup flooding, locks the session parameters on the first valid poll, and presents a desktop approval prompt under the active interactive Windows user token.
+
+### 4.4 Deterministic 6-Digit SAS Numeric Verification Code (`jts-direct-sas-v1`)
+
+For **every** direct LAN pairing attempt (both Zero-Paste mDNS discovery and manual `jtswin://pair/...`), Mac and Windows independently compute a deterministic 6-digit Short Authentication String (SAS) bound to both pinned P-256 SPKIs and the full 11-line `requestTranscript`:
+
+```text
+sasInput = UTF8("jts-direct-sas-v1\n" + companionSpkiBase64 + "\n" + controllerSpkiBase64 + "\n" + requestTranscript)
+digest   = SHA256(sasInput)
+codeInt  = BigEndianUInt32(digest[0..3]) % 1_000_000
+sasCode  = sprintf("%03u %03u", codeInt / 1000, codeInt % 1000)   // e.g. "482 917"
+```
+
+Mac displays `sasCode` immediately while polling `status == "pending"`, and Windows displays the identical 6-digit code in its desktop approval prompt and `SetupWindow` before operator approval.
+
 ## 5. Reference Implementation Files in This Repository
 
 - `Packages/JTSCompanionTransport/Sources/JTSCompanionIPC/CompanionIPCDirectEnroll.swift`
@@ -161,4 +203,7 @@ After verifying `companionSignatureBase64` against the pinned Windows SPKI, Mac 
 - `Packages/JTSCompanionTransport/Sources/JTSCompanionTransport/DirectCompanionConnector.swift`
 - `Packages/JTSCompanionTransport/Sources/JTSCompanionTransport/DirectEnrollmentClient.swift`
 - `Packages/JTSCompanionTransport/Sources/JTSCompanionDevices/CompanionDeviceRegistry.swift`
+- `JTSTerminal/CompanionDevices/DirectLanDiscoveryBrowser.swift`
+- `JTSTerminal/CompanionDevices/CompanionDirectEnrollmentModel.swift`
+- `JTSTerminal/CompanionDevices/CompanionUnifiedPairSheet.swift`
 - `Packages/JTSCompanionTransport/Tests/JTSCompanionTransportTests/DirectTransportTests.swift`
