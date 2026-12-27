@@ -92,7 +92,7 @@ When LAN Direct is enabled on Windows Companion, `AuthorityService` advertises a
   5. `port=<decimal uint16, 1..65535>`
   6. `tls12=<"1" if allowWindows10TLS12 else "0">`
 
-Mac (`DirectLanDiscoveryBrowser`) browses `_jts-direct._tcp` in `local.`, resolves `SRV` + `A` records, **cryptographically verifies `SHA256(DER(spki)).hexLower == id` before surfacing any card in UI**, and prefers resolved private-LAN IPv4 literals (e.g. `192.168.8.198`) over `.local` hostnames when constructing `DirectEndpoint` so the sandboxed XPC transport service connects directly over TCP.
+Mac (`DirectLanDiscoveryBrowser`) browses `_jts-direct._tcp` in `local.`, resolves `SRV` + `A` records, **cryptographically verifies `SHA256(DER(spki)).hexLower == id` before surfacing any card in UI**, and prefers resolved private-LAN IPv4 literals (e.g. `192.168.10.20`) over `.local` hostnames when constructing `DirectEndpoint` so the sandboxed XPC transport service connects directly over TCP.
 
 ## 4. Direct Enrollment Wire Exchange (Inside `jts-direct-enroll-v1` TLS)
 

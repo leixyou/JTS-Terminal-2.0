@@ -8,8 +8,8 @@ final class DirectTransportTests: XCTestCase {
     func testDirectEndpointAndPreambleRoundTripAndBounds() throws {
         let endpoint = try DirectEndpoint(host: "192.168.10.20", port: 49_872)
         XCTAssertEqual(endpoint.canonicalURL, "direct://192.168.10.20:49872")
-        let bonjourHost = try DirectEndpoint(host: "desktop-st4dk9q.local", port: 49_872)
-        XCTAssertEqual(bonjourHost.canonicalURL, "direct://desktop-st4dk9q.local:49872")
+        let bonjourHost = try DirectEndpoint(host: "workstation-win.local", port: 49_872)
+        XCTAssertEqual(bonjourHost.canonicalURL, "direct://workstation-win.local:49872")
         let ipv6 = try DirectEndpoint(host: "::1", port: 49_872)
         XCTAssertEqual(ipv6.canonicalURL, "direct://[::1]:49872")
         XCTAssertThrowsError(try DirectEndpoint(urlString: "direct://192.168.10.20"))
@@ -326,7 +326,7 @@ final class DirectTransportTests: XCTestCase {
         let ipcRequest = CompanionIPCDirectEnroll(
             privateKey: controllerRawScalar2,
             controllerName: "  Studio MacBook Pro \n",
-            directURL: "direct://192.168.8.198:49872",
+            directURL: "direct://192.168.10.20:49872",
             companionSPKI: companionSPKIData,
             invitationID: invitationUUID,
             secret: discoveryKey,
@@ -367,7 +367,7 @@ final class DirectTransportTests: XCTestCase {
             "v=1",
             "id=\(companion.deviceID)",
             "spki=\(spkiBase64)",
-            "name=DESKTOP-ST4DK9Q",
+            "name=WORKSTATION-WIN",
             "port=49872",
             "tls12=0"
         ]
@@ -384,27 +384,27 @@ final class DirectTransportTests: XCTestCase {
         // Prefers RFC1918 IPv4 literal over link-local APIPA and .local hostname, and rejects loopback/multicast.
         let discovered = try DirectDiscoveryWire.buildDiscoveredCompanion(
             txt: parsedTXT,
-            ipv4Candidates: ["127.0.0.1", "224.0.0.251", "169.254.10.5", "192.168.8.198"],
-            hostnameFallback: "DESKTOP-ST4DK9Q.local.",
+            ipv4Candidates: ["127.0.0.1", "224.0.0.251", "169.254.10.5", "192.168.10.20"],
+            hostnameFallback: "WORKSTATION-WIN.local.",
             srvPort: 49_872
         )
-        XCTAssertEqual(discovered.host, "192.168.8.198")
+        XCTAssertEqual(discovered.host, "192.168.10.20")
         XCTAssertEqual(discovered.port, 49_872)
-        XCTAssertEqual(discovered.name, "DESKTOP-ST4DK9Q")
+        XCTAssertEqual(discovered.name, "WORKSTATION-WIN")
         XCTAssertEqual(discovered.companionDeviceId, companion.deviceID)
         XCTAssertFalse(discovered.allowWindows10TLS12)
-        XCTAssertEqual(try DirectEndpoint(host: discovered.host, port: discovered.port).canonicalURL, "direct://192.168.8.198:49872")
+        XCTAssertEqual(try DirectEndpoint(host: discovered.host, port: discovered.port).canonicalURL, "direct://192.168.10.20:49872")
 
         // Falls back cleanly to normalized .local hostname if A-record has not arrived yet.
         let fallbackDiscovered = try DirectDiscoveryWire.buildDiscoveredCompanion(
             txt: parsedTXT,
             ipv4Candidates: [],
-            hostnameFallback: "DESKTOP-ST4DK9Q.local.",
+            hostnameFallback: "WORKSTATION-WIN.local.",
             srvPort: 49_872
         )
-        XCTAssertEqual(fallbackDiscovered.host, "desktop-st4dk9q.local")
+        XCTAssertEqual(fallbackDiscovered.host, "workstation-win.local")
         XCTAssertEqual(try DirectEndpoint(host: fallbackDiscovered.host, port: fallbackDiscovered.port).canonicalURL,
-                       "direct://desktop-st4dk9q.local:49872")
+                       "direct://workstation-win.local:49872")
 
         // Rejects self-device ID
         XCTAssertThrowsError(try DirectDiscoveryWire.validateTXT(parsedTXT, excludingDeviceID: companion.deviceID))
@@ -430,7 +430,7 @@ final class DirectTransportTests: XCTestCase {
 
         XCTAssertThrowsError(try DirectDiscoveryWire.buildDiscoveredCompanion(
             txt: parsedTXT,
-            ipv4Candidates: ["192.168.8.198"],
+            ipv4Candidates: ["192.168.10.20"],
             hostnameFallback: nil,
             srvPort: 49_873
         ))
@@ -530,7 +530,7 @@ final class DirectTransportTests: XCTestCase {
         defer { listener.stop() }
 
         let discovered = try DiscoveredWindowsCompanion(
-            name: "DESKTOP-ST4DK9Q",
+            name: "WORKSTATION-WIN",
             host: "127.0.0.1",
             port: port,
             companionDeviceId: companion.deviceID,

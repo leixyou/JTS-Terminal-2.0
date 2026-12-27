@@ -295,7 +295,7 @@ public enum DirectDiscoveryWire {
     }
 
     /// Resolves and validates a discovered endpoint host for `DirectEndpoint`, strictly preferring
-    /// resolved private-LAN IPv4 literals (e.g. `192.168.8.198`) over `.local` mDNS hostnames so the
+    /// resolved private-LAN IPv4 literals (e.g. `192.168.10.20`) over `.local` mDNS hostnames so the
     /// sandboxed XPC service connects directly over TCP without mDNS resolution delays.
     public static func selectPreferredEndpointHost(ipv4Candidates: [String],
                                                    hostnameFallback: String?,

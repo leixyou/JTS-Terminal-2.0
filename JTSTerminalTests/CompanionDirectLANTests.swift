@@ -61,8 +61,8 @@ struct CompanionDirectLANTests {
         let peerSPKI = P256.Signing.PrivateKey().publicKey.derRepresentation
         let peerDeviceID = try CompanionDeviceRegistry.peerDeviceID(forSPKI: peerSPKI)
         let target = try DiscoveredWindowsCompanion(
-            name: "DESKTOP-ST4DK9Q",
-            host: "192.168.8.198",
+            name: "WORKSTATION-WIN",
+            host: "192.168.10.20",
             port: 49872,
             companionDeviceId: peerDeviceID,
             companionSpkiBase64: peerSPKI.base64EncodedString(),
@@ -70,12 +70,12 @@ struct CompanionDirectLANTests {
         )
         let inviteID = UUID()
         let invite = try DirectPairingInvitation.forDiscovery(target: target, invitationID: inviteID)
-        #expect(invite.directURL == "direct://192.168.8.198:49872")
+        #expect(invite.directURL == "direct://192.168.10.20:49872")
         #expect(invite.secret == (try DirectDiscoveryWire.discoverySecret(companionDeviceID: peerDeviceID, invitationID: inviteID)))
 
         let zhDiag = CompanionDirectEnrollmentModel.failureDiagnostic(
             forCode: "DIRECT_LAN_CONNECT_TIMED_OUT",
-            host: "192.168.8.198",
+            host: "192.168.10.20",
             port: 49872,
             language: .simplifiedChinese
         )

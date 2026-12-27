@@ -33,7 +33,7 @@
 		<string>_jts-direct._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>JTS Terminal 需要在本地网络发现并直连你的 Windows / Mac Companion 设备。</string>
+	<string>$(INFOPLIST_KEY_NSLocalNetworkUsageDescription)</string>
 	<!-- User-supplied relay hosts use the dedicated HTTPS trust delegate.
 	     Enrollment requires HTTPS and authenticates its encrypted exchange. -->
 	<key>NSAppTransportSecurity</key>
